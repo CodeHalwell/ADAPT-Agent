@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A code interpreter for the harness (experimental).** `CodeInterpreter(tools=[...])`
+  in an agent's `tools=` offers the model `run_code`, which runs the Python it
+  writes in [Monty](https://github.com/pydantic/monty) (the new `monty` extra): a
+  sandbox with no files, network or third-party packages, and limits on time,
+  memory and output. The code can call the interpreter's `tools` as functions. Each
+  such call goes through the hooks, the gate, the approver and the run's limits as
+  the model's own calls do, and is in the trajectory, the verdicts, the stream and
+  the trace. What the code prints, returns or raises is screened before the model
+  sees it. `adapt harvest` lists the calls the code made rather than the code, and
+  `tool_sequence` skips `run_code` unless a row names it, so the same golden rows can
+  score an agent with the interpreter and one without. See
+  [Code interpreter](docs/harness.md#code-interpreter) and
+  `examples/35_harness_code_interpreter.py`.
+
+### Fixed
+
+- **The `tinker` extra installs a cookbook that works.** It is now held to
+  `tinker-cookbook>=0.8.5,<0.9`. Release 0.9.0, of 24 December 2026, added a method
+  that every dataset builder must have, so making an `AgentTasks` raised `TypeError`.
+
 ## [0.11.0] - 2026-12-24
 
 **Upgrading from 0.10.0:** this release fixes what a review of 0.10.0 found, most of

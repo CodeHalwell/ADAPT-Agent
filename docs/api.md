@@ -839,6 +839,7 @@ this is an index of the names it exports.
 | `MCPServer`, `MCPServerError` | Tools from an MCP server. | [MCP tools](harness.md#mcp-tools) |
 | `DotFetchTools`, `DotFetchSkills`, `DotFetchError` | The tools and skills of a dotfetch registry that fit each run's input. | [Tools from dotfetch](harness.md#tools-from-dotfetch) |
 | `Retrieval`, `Offered` | What such a source chose for a run (`RunResult.retrieval`). | [Tools from dotfetch](harness.md#tools-from-dotfetch) |
+| `CodeInterpreter`, `CodeInterpreterError` | A tool that runs the model's Python in a sandbox, with the gate on every call it makes. | [Code interpreter](harness.md#code-interpreter) |
 | `AgentTool` | What `agent.as_tool()` returns: an agent as another agent's tool. | [Sub-agents](harness.md#sub-agents) |
 | `sequence`, `parallel`, `handoff`, `Composition`, `CompositionResult`, `CompositionCheckpoint` | Several agents run as one. `loop` is in `adapt_agent.harness.composition`. | [Composition](harness.md#composition) |
 | `RunLog` | A JSONL record of each run. | [Run logs](harness.md#run-logs) |

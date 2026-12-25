@@ -1,10 +1,12 @@
 """Sources: tools and skills a run finds as it starts, rather than ones its agent holds.
 
 A source goes in an agent's ``tools`` or ``skills`` beside its own. There are
-three: an :class:`~adapt_agent.harness.mcp.MCPServer` lists a server's tools,
-and :class:`~adapt_agent.harness.dotfetch.DotFetchTools` and
+four: an :class:`~adapt_agent.harness.mcp.MCPServer` lists a server's tools,
+:class:`~adapt_agent.harness.dotfetch.DotFetchTools` and
 :class:`~adapt_agent.harness.dotfetch.DotFetchSkills` pick the few tools or
-skills a run's input needs out of a large registry.
+skills a run's input needs out of a large registry, and a
+:class:`~adapt_agent.harness.interpreter.CodeInterpreter` opens a sandbox for
+the run, and offers the one tool that runs code in it.
 
 They all load the same way, through :func:`open_toolsets`, once the gate has
 passed the run's input:

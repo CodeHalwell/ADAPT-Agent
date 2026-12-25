@@ -26,7 +26,7 @@ The core install is dependency-light. Framework extras (`adapt-agent[langgraph]`
 `[microsoft-agent-framework]`, `[google-adk]`, `[pydantic-ai]`, `[crewai]`,
 `[openai-agents]`, `[claude-agent]`) install the framework itself — you need one
 only if your agent already uses it. `[otel]` adds the OpenTelemetry bridge. `[mcp]`,
-`[dotfetch]`, `[system-one]` and `[tinker]` are for the harness. An LLM judge needs
+`[dotfetch]`, `[monty]`, `[system-one]` and `[tinker]` are for the harness. An LLM judge needs
 its provider's SDK: `[anthropic]`, `[openai]`, `[gemini]`, or `[judges]` for all three.
 **Install one framework per environment**: `[all]` omits CrewAI (it pins
 `openai<3`), so give CrewAI its own environment.
@@ -66,7 +66,7 @@ each carries the full API surface, per-framework notes and gotchas:
 - [references/harness.md](references/harness.md) — building an agent on
   ADAPT-Agent's own loop: tools, the gate, approvals and pausing, sessions,
   streaming, typed output, limits, sub-agents and composition, MCP, tools chosen
-  for each run by dotfetch, a router between fast and slow models, tuning, worlds
+  for each run by dotfetch, a code interpreter, a router between fast and slow models, tuning, worlds
   and rewards, training a model, and testing with a scripted model.
 
 ## Adding guardrails

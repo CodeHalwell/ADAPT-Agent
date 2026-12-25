@@ -117,6 +117,13 @@ mcp = [
 dotfetch = [
     "dotfetch>=0.28",
 ]
+# Monty, the sandboxed Python interpreter behind the harness's code interpreter
+# (adapt_agent.harness.CodeInterpreter), imported only when one is made. The
+# floor is the first release of the major line its tests were run against, and
+# they pass there and at 1.7.
+monty = [
+    "pydantic-monty>=1.0",
+]
 # The TypeSafe SDK, for the System One decision model in the harness
 # (adapt_agent.harness.SystemOne: routing, and questions about tool calls),
 # imported only when a SystemOne is made without a client of its own. The floor
@@ -128,9 +135,11 @@ system-one = [
 # (adapt_agent.harness.tinker, which only `import adapt_agent.harness.tinker`
 # loads). It brings in PyTorch, several GB by default on Linux, so it is left out
 # of `all`; docs/training.md says how to get the small CPU build. The floor is the
-# release tests/test_harness_tinker.py was run against.
+# release tests/test_harness_tinker.py was run against. 0.9 is left out: its
+# dataset builder needs a `get_renderer` that AgentTasks does not have, and it
+# deprecates the `renderers` module, which 0.10 removes.
 tinker = [
-    "tinker-cookbook>=0.8.5",
+    "tinker-cookbook>=0.8.5,<0.9",
 ]
 # A regex engine with a timeout. A golden-dataset row may carry its own pattern
 # (the `regex` check); the standard library's `re` cannot be interrupted, so

@@ -118,7 +118,10 @@ class Agent:
             :mod:`adapt_agent.harness.mcp`), a
             :class:`~adapt_agent.harness.dotfetch.DotFetchTools` adds the
             tools of a dotfetch registry that fit the run's input (see
-            :mod:`adapt_agent.harness.dotfetch`), and another agent's
+            :mod:`adapt_agent.harness.dotfetch`), a
+            :class:`~adapt_agent.harness.interpreter.CodeInterpreter` adds a
+            tool that runs the model's Python in a sandbox (see
+            :mod:`adapt_agent.harness.interpreter`), and another agent's
             :meth:`as_tool` adds that agent as a sub-agent (see
             :mod:`adapt_agent.harness.subagents`).
         skills: Skills the model may read (see :mod:`adapt_agent.harness.skills`):

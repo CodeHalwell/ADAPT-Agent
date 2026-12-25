@@ -171,7 +171,7 @@ print([(v.phase, v.tool_name, v.outcome) for v in run.decisions])   # every verd
 `support` needs no adapter for the rest of the library: `evaluate_agent(support, data)` scores it, and `support.optimize(data, out="tuned.yaml")` tunes it. The harness also has:
 
 - **Models** — Anthropic, OpenAI (Chat Completions and Responses), Gemini, Mistral, Cohere, Bedrock, Hugging Face and OpenAI-compatible servers such as Ollama, with retries and fallbacks.
-- **Tools** — typed Python functions, MCP servers, the few a [dotfetch](https://github.com/CodeHalwell/dotfetch) registry has for each run, skills, and other agents as sub-agents.
+- **Tools** — typed Python functions, MCP servers, the few a [dotfetch](https://github.com/CodeHalwell/dotfetch) registry has for each run, skills, and other agents as sub-agents. A code interpreter runs the Python a model writes in [Monty](https://github.com/pydantic/monty)'s sandbox, with the gate on every call it makes.
 - **Control** — approvals that can pause a run and resume it in another process, budgets on tokens and cost, taint tracking of untrusted content, dry runs that show what an agent would do, and hooks.
 - **Fast and slow thinking** — a decision model sends the easy requests to a lighter model, and asks for approval when a tool call looks risky.
 - **Conversations** — streaming, sessions kept in files or SQLite, memory, typed output and context management.
@@ -247,7 +247,7 @@ Start with the [governance quick start](https://github.com/CodeHalwell/ADAPT-Age
 | Claude Agent SDK | `claude-agent` | yes | `claude_agent.governance_hooks()` |
 | Google ADK | `google-adk` | yes | `google_adk.governance_plugin()` |
 | Microsoft Agent Framework | `microsoft-agent-framework` | yes | `agent_framework.governance_bundle()` |
-| ADAPT-Agent's own [harness](#build-the-agent-here-the-harness-experimental) | none (`mcp` for MCP tools, `dotfetch` for a dotfetch registry's) | yes | built into the loop: `Agent(gate=...)` |
+| ADAPT-Agent's own [harness](#build-the-agent-here-the-harness-experimental) | none (`mcp` for MCP tools, `dotfetch` for a dotfetch registry's, `monty` for the code interpreter) | yes | built into the loop: `Agent(gate=...)` |
 
 Each framework has a guide with runnable examples under [docs/frameworks/](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/docs/frameworks/index.md). These frameworks move quickly and the bindings track recent releases; the minimum versions are in [`pyproject.toml`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/pyproject.toml).
 

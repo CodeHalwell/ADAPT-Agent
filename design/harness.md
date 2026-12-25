@@ -57,8 +57,12 @@ Together these allow a loop that no framework closes for you:
 - **Matching other frameworks feature for feature.** The roadmap takes the
   best idea from each (see "Learning from other harnesses"), but there is no
   graph DSL, no built-in file or shell tools and no UI.
-- **A sandbox.** Tools are the user's own functions, and isolating them is the
-  user's job.
+- **A sandbox of its own.** Tools are the user's own functions, and isolating
+  them is the user's job. Code the *model* writes is different: the optional
+  `CodeInterpreter` (`harness/interpreter.py`) runs it in Monty, a sandbox
+  someone else maintains, and the loop's part is to put every call that code
+  makes through the gate. What comes next for it is in
+  [`interpreter.md`](interpreter.md).
 - **Replacing the framework integrations.** They stay, and stay supported.
 - **Every provider on day one.** Two to start with.
 

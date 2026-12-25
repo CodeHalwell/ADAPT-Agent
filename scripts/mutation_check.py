@@ -84,6 +84,7 @@ _HARNESS_LOOP = "adapt_agent/harness/loop.py"
 _HARNESS_COMPOSITION = "adapt_agent/harness/composition.py"
 _HARNESS_SOURCES = "adapt_agent/harness/sources.py"
 _HARNESS_DOTFETCH = "adapt_agent/harness/dotfetch.py"
+_HARNESS_INTERPRETER = "adapt_agent/harness/interpreter.py"
 _HARNESS_MCP = "adapt_agent/harness/mcp.py"
 _HARNESS_TOOLS = "adapt_agent/harness/tools.py"
 _HARNESS_ROUTING = "adapt_agent/harness/routing.py"
@@ -240,6 +241,7 @@ _TESTS_HARNESS_PROGRESS = tests("harness_progress_rules")
 _TESTS_HARNESS_MCP = tests("harness_mcp")
 _TESTS_SCHEMA_LIMITS = tests("harness_schema_limits")
 _TESTS_HARNESS_DOTFETCH = tests("harness_dotfetch")
+_TESTS_HARNESS_INTERPRETER = tests("harness_interpreter")
 _TESTS_HARNESS_ROUTING = tests("harness_routing")
 _TESTS_HARNESS_ROUTING_AND_OUTPUT = tests("harness_routing", "harness_output")
 _TESTS_HARNESS_DECISIONS = tests("harness_decisions")
@@ -2381,7 +2383,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-unrun-trajectory-yielded",
         _HARNESS_LOOP,
-        "ToolCall(c.name, {}, c.result, c.id) if place in self._unran else c",
+        "dataclasses.replace(c, arguments={}) if place in self._unran else c",
         "c",
         "a stream's trajectory leaves out the arguments of calls that did not run",
         tests=_TESTS_HARNESS,
@@ -3171,6 +3173,94 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS_MCP,
     ),
     Mutant(
+        "harness-code-calls-unchecked",
+        _HARNESS_LOOP,
+        "            decided = await self._decide(call, span, tool=tool)\n",
+        "            decided = call, tool, tool.prepare(call.arguments)[0]\n",
+        "a call an interpreter's code makes passes the hooks, the gate and the approver",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-code-refusal-returned",
+        _HARNESS_LOOP,
+        "if block.is_error or len(self.planned) > planned:",
+        "if len(self.planned) > planned:",
+        "a call that was refused raises in the code, which cannot take it for a result",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-code-ask-unrecorded",
+        _HARNESS_LOOP,
+        "                asked = self._record_unapproved(decided)\n",
+        "                asked = decided.decision\n",
+        "a call the code could not wait on a person for is recorded as not approved",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-code-calls-uncounted",
+        _HARNESS_LOOP,
+        "        self.processed += 1\n        planned = len(self.planned)\n",
+        "        planned = len(self.planned)\n",
+        "the calls an interpreter's code makes count against max_tool_calls",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-code-calls-hidden-from-rules",
+        _HARNESS_LOOP,
+        "        handled += [made for made, _ in self._from_code]\n",
+        "",
+        "a policy rule sees the calls that code still running has made",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-code-refused-arguments-shown",
+        _HARNESS_LOOP,
+        "        for call, did_run in made:\n            if not did_run:\n",
+        "        for call, did_run in made:\n            if False:\n",
+        "a stream leaves out the arguments of a call by code that the gate refused",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-code-block-swallowed",
+        _HARNESS_LOOP,
+        "        if isinstance(error, (SecurityBlockedError, _WrapperFailed)):\n",
+        "        if isinstance(error, SecurityBlockedError):\n",
+        "an around_tool hook cannot swallow what ended a call an interpreter's code made",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-code-error-unscreened",
+        _HARNESS_INTERPRETER,
+        "            parts = [ERROR_NOTE, cut(exc.display().rstrip(), self._limit)]\n",
+        "            raise ToolFailed(exc.display()) from exc\n",
+        "an error's text, which the code chose, goes through the result check",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-code-digits-uncounted",
+        _HARNESS_INTERPRETER,
+        "            self._count(value.bit_length() // 3)",
+        "            self._count(0)",
+        "a value of many long integers is refused before the host writes it out",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-code-past-results-trusted",
+        _HARNESS_INTERPRETER,
+        "        self.untrusted = any(each.untrusted for each in self.functions.values())\n",
+        "        self.untrusted = False\n",
+        "a past result of code that could read untrusted content is untrusted",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-code-runs-dry",
+        _HARNESS_INTERPRETER,
+        "read_only=all(each.read_only for each in self.functions.values()),",
+        "read_only=True,",
+        "a dry run runs code only if none of the tools it can call changes anything",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
         "harness-dotfetch-description-unscreened",
         _HARNESS_DOTFETCH,
         "            screened=untrusted,\n",
@@ -3473,6 +3563,46 @@ MUTANTS: tuple[Mutant, ...] = (
         'if outcome in ("allow", "block"):',
         "a harvested row never expects a call the gate refused",
         tests=("tests/test_harness_runlog.py",),
+    ),
+    Mutant(
+        "harness-harvest-code-expected",
+        "adapt_agent/optimization/harvest.py",
+        'if call is None or call.get("type") != CODE_CALL:',
+        "if True:",
+        "a harvested row expects the calls an interpreter's code made, not the code itself",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-harvest-interpreter-forbidden",
+        "adapt_agent/optimization/harvest.py",
+        "            ran.add(name)\n            if call is None",
+        "            if call is None",
+        "a harvested row does not forbid an interpreter that also ran",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "harness-code-type-lost-on-resume",
+        "adapt_agent/harness/resume.py",
+        'return data if call.type is None else {**data, "type": call.type}',
+        "return data",
+        "a run carried on from a checkpoint still knows which calls ran code",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "trajectory-code-call-compared",
+        _TRAJECTORY,
+        "call.type != CODE_CALL or not named.isdisjoint(names_of(call))",
+        "True",
+        "tool_sequence skips an interpreter's own call unless the row names it",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "trajectory-named-code-call-skipped",
+        _TRAJECTORY,
+        "call.type != CODE_CALL or not named.isdisjoint(names_of(call))",
+        "call.type != CODE_CALL",
+        "tool_sequence compares an interpreter's own call when the row names it",
+        tests=_TESTS_HARNESS_INTERPRETER,
     ),
     Mutant(
         "harness-pooled-tool-offered",
@@ -3991,7 +4121,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-taint-withheld-result-taints",
         _HARNESS_LOOP,
-        "        if tool.untrusted:\n"
+        "        if tool.untrusted and not isinstance(tool, CodeTool):  # its code's own calls have\n"
         "            # Only once the check has passed it, and before any later call is checked.\n"
         "            self.taint.read(call.name)\n",
         "",
