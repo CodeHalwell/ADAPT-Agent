@@ -70,7 +70,7 @@ adapt-agent info
 ```
 
 ```text
-ADAPT-Agent v0.11.0
+ADAPT-Agent v0.11.1
 Evaluate and optimise LLM agents against golden datasets, with built-in guardrails.
 
 Features:
@@ -136,7 +136,7 @@ JSON output shape:
 {
   "status": "ready",
   "agent_id": "agent-007",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "controls": {
     "policy_rules": 2,
     "firewall_blocked_patterns": 1,

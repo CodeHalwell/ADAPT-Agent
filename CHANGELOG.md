@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-25
+
+Only the `tinker` extra changes. If you do not use it, there is nothing to upgrade for.
+
+### Fixed
+
+- **The `tinker` extra installs a cookbook that works.** It is now held to
+  `tinker-cookbook>=0.8.5,<0.9`. Cookbook 0.9.0, released on 24 December 2026, added a
+  method that every dataset builder must have, so making an `AgentTasks` raised
+  `TypeError`.
+
 ## [0.11.0] - 2026-12-24
 
 **Upgrading from 0.10.0:** this release fixes what a review of 0.10.0 found, most of
@@ -3990,7 +4001,8 @@ package that actually installs and is usable end to end.
   optimization, adversarial defense, evaluation, observability, patches, and the
   `adapt-agent` CLI (`info` command).
 
-[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.8.0...v0.9.0

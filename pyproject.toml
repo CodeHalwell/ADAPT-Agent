@@ -128,9 +128,11 @@ system-one = [
 # (adapt_agent.harness.tinker, which only `import adapt_agent.harness.tinker`
 # loads). It brings in PyTorch, several GB by default on Linux, so it is left out
 # of `all`; docs/training.md says how to get the small CPU build. The floor is the
-# release tests/test_harness_tinker.py was run against.
+# release tests/test_harness_tinker.py was run against. 0.9 is left out: its
+# dataset builder needs a `get_renderer` that AgentTasks does not have, and it
+# deprecates the `renderers` module, which 0.10 removes.
 tinker = [
-    "tinker-cookbook>=0.8.5",
+    "tinker-cookbook>=0.8.5,<0.9",
 ]
 # A regex engine with a timeout. A golden-dataset row may carry its own pattern
 # (the `regex` check); the standard library's `re` cannot be interrupted, so
