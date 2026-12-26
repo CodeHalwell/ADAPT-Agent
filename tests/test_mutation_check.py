@@ -11,6 +11,9 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -233,6 +236,45 @@ def test_every_targeted_mutant_names_test_files():
         for test in mutant.tests:
             assert test.startswith("tests/test_") and test.endswith(".py"), (mutant.id, test)
         assert len(set(mutant.tests)) == len(mutant.tests), mutant.id
+
+
+@pytest.mark.parametrize("total", [1, 2, 3, 7])
+def test_the_shards_hold_every_mutant_once(total):
+    module = load()
+    shards = [module.selected_mutants(None, (number, total)) for number in range(1, total + 1)]
+    assert sorted(m.id for s in shards for m in s) == sorted(m.id for m in module.MUTANTS)
+    assert max(map(len, shards)) - min(map(len, shards)) <= 1
+
+
+@pytest.mark.parametrize("text", ["0/2", "3/2", "2", "1/0", "-1/2", "a/b", "1/2/3", ""])
+def test_a_shard_that_is_not_one_of_n_is_refused(text, capsys):
+    with pytest.raises(SystemExit) as stopped:
+        load().main(["--list", f"--shard={text}"])
+    assert stopped.value.code == 2
+    assert "is not K/N" in capsys.readouterr().err
+
+
+def test_an_empty_shard_does_not_pass(capsys):
+    """A green job that checked nothing would look like one that checked its half."""
+    module = load()
+    assert module.main(["--only", module.MUTANTS[0].id, "--shard", "2/2"]) == 2
+    assert "shard 2/2" in capsys.readouterr().err
+
+
+def test_ci_runs_every_shard():
+    """A gap in the numbers, or a second axis in the matrix, would leave mutants unchecked.
+
+    The jobs take the number of shards from ``strategy.job-total``, which counts every
+    combination of a matrix.
+    """
+    workflow = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    job = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["mutation"]
+    assert list(job["strategy"]["matrix"]) == ["shard"]
+    numbers = job["strategy"]["matrix"]["shard"]
+    assert numbers == list(range(1, len(numbers) + 1))
+    commands = [step["run"] for step in job["steps"] if "mutation_check" in step.get("run", "")]
+    shard = "${{ matrix.shard }}/${{ strategy.job-total }}"
+    assert commands == [f"python scripts/mutation_check.py --shard {shard}"]
 
 
 def copy_one(dst, module):

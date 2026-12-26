@@ -316,11 +316,17 @@ jobs:
   # vulnerability in .jules/sentinel.md -- and fails if the suite stays green.
   # It is what stops a change (human or automated) from weakening a security
   # test while leaving coverage untouched.
-  # The full run takes 10 to 18 minutes on a hosted runner, and a slow runner
-  # can take half as long again, so the limit leaves room for one.
+  #
+  # The whole list takes 25 to 40 minutes on one hosted runner, so two share it,
+  # and each checks every second mutant. When that gets slow as well, add a 3 to
+  # the list below: the command takes the number of shards from it.
   mutation:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -332,7 +338,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - name: Mutation check (security modules)
-        run: python scripts/mutation_check.py
+        run: python scripts/mutation_check.py --shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
   # A pull request is otherwise judged only by the tests it contains, and a
   # failing check can be made to pass by fixing the code *or* by editing the
