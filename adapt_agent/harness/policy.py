@@ -28,7 +28,6 @@ import dataclasses
 import inspect
 import itertools
 import json
-import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple
 
@@ -37,7 +36,6 @@ from adapt_agent.core.messages import (
     CallTokens,
     Message,
     ModelResponse,
-    TextBlock,
     ToolSpec,
     ToolUseBlock,
 )
@@ -64,12 +62,22 @@ class Sample:
     cached: int = 0
 
 
-#: Messages and tools to the prompt's token ids.
-Render = Callable[[str | None, Sequence[Message], Sequence[ToolSpec]], Sequence[int]]
-#: The prompt's ids, and the most tokens to sample, to the reply.
-Sampler = Callable[[Sequence[int], int | None], Sample | Awaitable[Sample]]
 #: The sampled ids, and the tools on offer, to the reply's blocks.
 Parse = Callable[[Sequence[int], Sequence[ToolSpec]], Iterable[Block]]
+
+
+class Prompt(NamedTuple):
+    """What ``render`` may return in place of the ids alone, where how a reply is
+    read depends on the prompt it answers."""
+
+    ids: Sequence[int]
+    parse: Parse
+
+
+#: Messages and tools to the prompt's token ids.
+Render = Callable[[str | None, Sequence[Message], Sequence[ToolSpec]], Sequence[int] | Prompt]
+#: The prompt's ids, and the most tokens to sample, to the reply.
+Sampler = Callable[[Sequence[int], int | None], Sample | Awaitable[Sample]]
 
 
 class SampledPolicy(ModelProvider):
@@ -90,14 +98,16 @@ class SampledPolicy(ModelProvider):
         render: Messages and tools to token ids.
         sample: Token ids to a :class:`Sample`; may be a coroutine function.
         parse: Sampled ids to content blocks. A tool call may leave its ``id``
-            empty.
+            empty. Not needed if ``render`` returns a :class:`Prompt`.
         model: The model's name, for its price and for the record.
     """
 
     name = "policy"
     returns_tokens = True
 
-    def __init__(self, render: Render, sample: Sampler, parse: Parse, *, model: str = "policy"):
+    def __init__(
+        self, render: Render, sample: Sampler, parse: Parse | None = None, *, model: str = "policy"
+    ):
         super().__init__(model, temperature=None)
         self._render = render
         self._sample = sample
@@ -130,10 +140,10 @@ class SampledPolicy(ModelProvider):
                 f"the trainer decides how its model is sampled, so {type(self).__name__} "
                 f"takes no {', '.join(refused)}; set it in the trainer"
             )
-        prompt = tuple(self._render(system, messages, tools))
+        prompt, parse = self._prompt(system, messages, tools)
         sampled = self._sample(prompt, settings.get("max_tokens"))
         sample = await sampled if inspect.isawaitable(sampled) else sampled
-        content, stop_reason = self._reply(sample, tools)
+        content, stop_reason = self._reply(sample, parse(sample.ids, tools), tools)
         return ModelResponse(
             content,
             stop_reason,
@@ -145,10 +155,23 @@ class SampledPolicy(ModelProvider):
             ),
         )
 
-    def _reply(self, sample: Sample, tools: Sequence[ToolSpec]) -> tuple[tuple[Block, ...], str]:
+    def _prompt(
+        self, system: str | None, messages: Sequence[Message], tools: Sequence[ToolSpec]
+    ) -> tuple[tuple[int, ...], Parse]:
+        """The prompt's ids, and what reads the reply to it."""
+        rendered = self._render(system, messages, tools)
+        if isinstance(rendered, Prompt):
+            return tuple(rendered.ids), rendered.parse
+        if self._parse is None:
+            raise TypeError(f"{type(self).__name__} needs `parse`, as `render` returned only ids")
+        return tuple(rendered), self._parse
+
+    def _reply(
+        self, sample: Sample, parsed: Iterable[Block], tools: Sequence[ToolSpec]
+    ) -> tuple[tuple[Block, ...], str]:
         """The reply's blocks and stop reason. A call in a reply that was cut
         off is left out: it may be cut off too."""
-        blocks = tuple(self._parse(sample.ids, tools))
+        blocks = tuple(parsed)
         if sample.truncated:
             whole = tuple(block for block in blocks if not isinstance(block, ToolUseBlock))
             return whole, "max_tokens"
@@ -198,81 +221,6 @@ def wants_text(schema: Mapping[str, Any], value: Any) -> bool:
     if value is None and "null" in kinds:
         return False
     return "string" in kinds and kinds <= {"string", "null"}
-
-
-# -- text that spells out a control token ------------------------------------------------
-
-
-def starts_of(tokens: Iterable[str]) -> re.Pattern[str]:
-    """What matches the first character of each of ``tokens`` in a text. A
-    single character or white space is left out, as a space cannot break it up."""
-    words = {token.strip() for token in tokens}
-    return re.compile(f"(?={any_of(sorted(word for word in words if len(word) > 1))}).")
-
-
-def any_of(words: Iterable[str]) -> str:
-    """A pattern for the shortest of ``words`` that fits. It reads what they
-    have in common once: a tokenizer can have over a thousand."""
-    rest: dict[str, list[str]] = {}
-    for word in words:
-        rest.setdefault(word[:1], []).append(word[1:])
-    if "" in rest:
-        return ""
-    options = [re.escape(first) + any_of(after) for first, after in rest.items()]
-    return f"(?:{'|'.join(options) or '(?!)'})"
-
-
-def as_text(value: Any, starts: re.Pattern[str]) -> Any:
-    """``value`` with a space after each of ``starts`` in its text, so that the
-    model reads ``< |im_end|>`` where a message spells out ``<|im_end|>``."""
-    if isinstance(value, str):
-        return starts.sub(r"\g<0> ", value)
-    if isinstance(value, Mapping):
-        return {as_name(key, starts): as_text(item, starts) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [as_text(item, starts) for item in value]
-    return value
-
-
-def as_name(name: Any, starts: re.Pattern[str]) -> Any:
-    """``name`` :func:`as_text`, with the ``<`` and ``>`` that some formats write
-    around one: they would make a token of ``|im_end|``. An ordinary name stays."""
-    if not isinstance(name, str) or re.fullmatch(r"[\w-]+", name):
-        return name
-    return as_text(f"<{name}>", starts)[1:-1]
-
-
-def plain(record: Any, starts: re.Pattern[str]) -> Any:
-    """``record``, a content block or a tool, with every field :func:`as_text`."""
-    fields = {f.name: as_text(getattr(record, f.name), starts) for f in dataclasses.fields(record)}
-    if "name" in fields:
-        fields["name"] = as_name(record.name, starts)
-    return dataclasses.replace(record, **fields)
-
-
-class ControlTokens(NamedTuple):
-    """What finds a model's control tokens in a text (see :func:`starts_of`)."""
-
-    every: re.Pattern[str]  #: All of them.
-    outside: re.Pattern[str]  #: All but those a model writes inside its own turn.
-
-
-def plain_message(message: Message, marks: ControlTokens) -> Message:
-    """``message`` with no control token in what a user or a tool wrote.
-
-    The model's own turn keeps its reasoning tags and the marks of its tool
-    calls: a call that could not be read is still in its text, and goes back to
-    the model as it was written.
-    """
-    starts = marks.every if message.role == "user" else marks.outside
-    content = [plain(block, starts) for block in message.content]
-    if message.role == "assistant":
-        # The texts of a reply are joined in the prompt, so a token can be in two of them.
-        whole = "".join(block.text for block in content if isinstance(block, TextBlock))
-        if starts.search(whole):
-            rest = [block for block in content if not isinstance(block, TextBlock)]
-            content = [TextBlock(as_text(whole, starts)), *rest]
-    return dataclasses.replace(message, content=tuple(content))
 
 
 __all__ = ["Sample", "SampledPolicy"]

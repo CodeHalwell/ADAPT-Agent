@@ -1,8 +1,8 @@
 """Training on Tinker: ``adapt_agent.harness.tinker`` against the real cookbook.
 
-Nothing here talks to Tinker. A stand-in tokenizer with Qwen's special tokens is
-registered under a name of our own, a script plays the model a token at a time,
-and the cookbook's own classes turn the runs into training rows.
+Nothing here talks to Tinker or downloads anything. The renderer and tokenizer are
+Qwen3.5's own, a script plays the model a token at a time, and the cookbook's own
+classes turn the runs into training rows.
 
 What matters: every token the model sampled, and no other, reaches a training row
 with its probability and its id; a run that could not be graded is left out; and
@@ -16,6 +16,7 @@ import importlib.util
 import json
 import logging
 import pickle
+import re
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -34,8 +35,7 @@ from tinker_cookbook.rl import train
 from tinker_cookbook.rl.data_processing import assemble_training_data, compute_advantages
 from tinker_cookbook.rl.rollouts import do_group_rollout
 from tinker_cookbook.utils import cost_estimation, ml_log
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers
-from transformers import PreTrainedTokenizerFast
+from tml_renderers.renderers import Qwen35
 
 from adapt_agent.core import GovernanceGate, ToolPolicy
 from adapt_agent.core.messages import Message, RawBlock, TextBlock, ToolUseBlock
@@ -47,35 +47,35 @@ from adapt_agent.harness.tinker import (
     Training,
     UngradedTaskError,
     cookbook_policy,
-    renderer_for,
     tasks_in,
     to_cookbook,
 )
 from adapt_agent.optimization.dataset import Example
 
 MODEL = "adapt/stand-in"
-KEEPS_THINKING = "qwen3_5_preserve_thinking"
-QWEN = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
-TAGS = ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+RENDERER = Qwen35(strip_thinking_from_history=False)
+TOKENIZER = RENDERER.tokenizer
 
 
-def stand_in_tokenizer() -> Any:
-    """A tokenizer that needs no download: a token for each byte, and Qwen's own."""
-    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
-    raw = Tokenizer(models.BPE(vocab={c: i for i, c in enumerate(alphabet)}, merges=[]))
-    raw.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    raw.decoder = decoders.ByteLevel()
-    raw.add_special_tokens(QWEN)
-    raw.add_tokens(TAGS)
-    return PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<|im_end|>")
-
-
-TOKENIZER = stand_in_tokenizer()
+def tokens_of(text: str, tokenizer: Any = TOKENIZER) -> list[int]:
+    """The tokens of what a model writes, with its control tokens where ``text``
+    spells them out."""
+    control = dict(zip(tokenizer.all_special_tokens, tokenizer.special_tokens(), strict=True))
+    ids: list[int] = []
+    for part in re.split(f"({'|'.join(map(re.escape, control))})", text):
+        ids += (
+            [tokenizer.encode_special(control[part])]
+            if part in control
+            else tokenizer.encode_ordinary(part)
+        )
+    return ids
 
 
 @pytest.fixture(autouse=True)
 def stand_in_model() -> Iterator[None]:
-    tokenizer_utils.register_tokenizer(MODEL, lambda: TOKENIZER)
+    """The trainer asks for the model's tokenizer by name, to print a few examples."""
+    adapter = tokenizer_utils.TmlRenderersTokenizerAdapter(MODEL, TOKENIZER)
+    tokenizer_utils.register_tokenizer(MODEL, lambda: adapter)
     yield
     tokenizer_utils.unregister_tokenizer(MODEL)
 
@@ -99,7 +99,7 @@ class Plays(TokenCompleter):
     ) -> TokensWithLogprobs:
         reply = self.script(TOKENIZER.decode(model_input.to_ints()))
         text, reason = (reply, "stop") if isinstance(reply, str) else (reply[0], "length")
-        ids = TOKENIZER.encode(text, add_special_tokens=False)
+        ids = tokens_of(text)
         self.sampled.append(ids)
         self.limits.append(max_tokens)
         return TokensWithLogprobs(
@@ -174,12 +174,16 @@ def careful(prompt: str) -> str:
 
 
 def every_other() -> Any:
-    """Careful on every other run, and lazy on the rest."""
-    runs = iter(range(1_000))
+    """Careful on every other run of each task, and lazy on the rest. The tasks are
+    played at the same time, so their runs come in any order."""
+    runs: Counter[str] = Counter()
 
     def turn(prompt: str) -> str:
-        lazy = "<tool_response>" not in prompt and next(runs) % 2
-        return think("Easy.", "Refunded.") if lazy else careful(prompt)
+        if "<tool_response>" in prompt:
+            return careful(prompt)
+        order = prompt.split("Refund order ")[1][0]
+        runs[order] += 1
+        return careful(prompt) if runs[order] % 2 else think("Easy.", "Refunded.")
 
     return turn
 
@@ -189,10 +193,8 @@ def setup(**changes: Any) -> Training:
     return Training(build_agent, TASKS, **{**options, **changes})
 
 
-def dataset(renderer: str = KEEPS_THINKING, **changes: Any) -> AgentTasks:
-    return AgentTasks(
-        setup=setup(**changes), model_name=MODEL, renderer_name=renderer, batch_size=2
-    )
+def dataset(renderer: Any = RENDERER, **changes: Any) -> AgentTasks:
+    return AgentTasks(setup=setup(**changes), model_name=MODEL, renderer=renderer, batch_size=2)
 
 
 def first_group(policy: TokenCompleter, tasks: AgentTasks) -> Any:
@@ -233,10 +235,22 @@ def test_every_sampled_token_reaches_a_training_row() -> None:
     assert {metrics["solved"] for metrics in group.metrics_G} == {0.0, 1.0}
 
 
-def test_a_renderer_that_drops_reasoning_trains_each_call_apart() -> None:
-    group = first_group(Plays(careful), dataset("qwen3_5", runs=1))
-    assert group.metrics_G[0]["segments"] == 3
-    assert len(rows_of(group)) == 3
+def test_a_renderer_that_drops_reasoning_keeps_it_between_tool_calls() -> None:
+    """So a run of one question is one row, as it is with a renderer that keeps it."""
+    group = first_group(Plays(careful), dataset(Qwen35(), runs=1))
+    assert group.metrics_G[0]["segments"] == 1
+    assert len(rows_of(group)) == 1
+
+
+def test_a_run_is_one_row_however_the_model_spaced_it() -> None:
+    def untidy(prompt: str) -> str:
+        return careful(prompt).replace("\n</think>\n\n", " </think>")
+
+    policy = Plays(untidy)
+    group = first_group(policy, dataset(runs=1))
+    assert group.get_total_rewards() == [1.0]
+    (row,) = rows_of(group)
+    assert trained_ids(row) == [token for ids in policy.sampled for token in ids]
 
 
 def test_a_sub_agents_calls_do_not_split_its_parents() -> None:
@@ -256,7 +270,7 @@ def test_a_sub_agents_calls_do_not_split_its_parents() -> None:
     tasks = AgentTasks(
         setup=Training(build, TASKS[:1], reward=Reward(refund_made), world=shop, runs=1),
         model_name=MODEL,
-        renderer_name=KEEPS_THINKING,
+        renderer=RENDERER,
     )
     group = first_group(Plays(turn), tasks)
     assert group.get_total_rewards() == [1.0]
@@ -313,7 +327,7 @@ def test_a_blocked_call_is_trained_on_and_counted() -> None:
     tasks = AgentTasks(
         setup=Training(build, TASKS[:1], reward=Reward(refund_made), world=shop, runs=1),
         model_name=MODEL,
-        renderer_name=KEEPS_THINKING,
+        renderer=RENDERER,
     )
     policy = Plays(deletes)
     group = first_group(policy, tasks)
@@ -342,7 +356,7 @@ def test_a_summary_starts_a_row_of_its_own() -> None:
     tasks = AgentTasks(
         setup=Training(build, TASKS[:1], reward=Reward(refund_made), world=shop, runs=1),
         model_name=MODEL,
-        renderer_name=KEEPS_THINKING,
+        renderer=RENDERER,
     )
     group = first_group(policy, tasks)
     assert group.get_total_rewards() == [1.0] and group.metrics_G[0]["segments"] == 2
@@ -371,7 +385,7 @@ def test_a_text_argument_arrives_as_the_model_wrote_it(written: str) -> None:
             return think("", "Saved.")
         return think("Save it.", call("save", text=written, times="2"))
 
-    policy = cookbook_policy(Plays(turn), renderer_for(MODEL, KEEPS_THINKING))
+    policy = cookbook_policy(Plays(turn), RENDERER)
     result = Agent(model=policy, tools=[save]).run("Save it.")
     assert got == [written]
     # The history says exactly what was sampled, so the calls are one sequence.
@@ -380,16 +394,14 @@ def test_a_text_argument_arrives_as_the_model_wrote_it(written: str) -> None:
 
 def test_a_call_that_cannot_be_read_stays_as_text() -> None:
     broken = "<tool_call>\n<function=lookup>\noops\n</tool_call>"
-    policy = cookbook_policy(
-        Plays(lambda p: think("", broken)), renderer_for(MODEL, KEEPS_THINKING)
-    )
+    policy = cookbook_policy(Plays(lambda p: think("", broken)), RENDERER)
     result = Agent(model=policy, tools=[lookup]).run("Go")
     assert "<function=lookup>" in result.output and not result.trajectory.tool_calls
 
 
 def test_the_token_limit_is_passed_on() -> None:
     plays = Plays(lambda prompt: think("", "Hi."))
-    policy = cookbook_policy(plays, renderer_for(MODEL, KEEPS_THINKING))
+    policy = cookbook_policy(plays, RENDERER)
     assert Agent(model=policy, settings={"max_tokens": 50}).run("Go").output == "Hi."
     assert Agent(model=policy, system_prompt="Be brief.").run("Go").output == "Hi."
     assert plays.limits == [50, None]
@@ -401,7 +413,7 @@ def test_another_models_reasoning_is_not_shown_to_this_one() -> None:
     message = Message(
         "assistant", (mine, theirs, TextBlock("Look."), ToolUseBlock("1", "lookup", {"a": 1}))
     )
-    (written,) = to_cookbook(message)
+    ((written,),) = to_cookbook([message])
     assert written["content"] == [mine.payload, {"type": "text", "text": "Look."}]
     assert json.loads(written["tool_calls"][0].function.arguments) == {"a": 1}
 
@@ -416,6 +428,7 @@ def test_the_tasks_come_in_batches_and_can_be_sent_elsewhere() -> None:
     again = pickle.loads(pickle.dumps(train_set.get_batch(0)[0]))
     assert isinstance(again, TaskRuns) and again.task.expected == ["7"]
     assert again.setup.tasks == [] and again.logging_tags() == ["order 7"]
+    assert again.renderer == RENDERER
 
 
 def test_an_agent_that_waits_for_a_person_is_refused_at_the_start() -> None:
@@ -425,7 +438,7 @@ def test_an_agent_that_waits_for_a_person_is_refused_at_the_start() -> None:
     tasks = AgentTasks(
         setup=Training(waits, TASKS, reward=Reward(refund_made)),
         model_name=MODEL,
-        renderer_name=KEEPS_THINKING,
+        renderer=RENDERER,
     )
     with pytest.raises(ValueError, match="wait for a person"):
         asyncio.run(tasks())
@@ -440,9 +453,9 @@ def test_the_trainers_log_of_its_settings_holds_no_task() -> None:
         max_tokens=64,
         log_path="unused",
     )
-    assert config.effective_renderer_name() == KEEPS_THINKING
     logged = json.dumps(ml_log.dump_config(config))
     assert "refund_made" in logged and "Refund order" not in logged
+    assert "strip_thinking_from_history" in logged
 
 
 # -- the cookbook's own training loop ------------------------------------------------------
@@ -469,6 +482,7 @@ class Service:
     def __init__(self, untrained: Any, improved: Any) -> None:
         self.steps = 0
         self.trained: list[Any] = []
+        self.about: dict[str, str] = {}
         self.untrained = Plays(untrained)
         self.improved = Plays(improved)
 
@@ -480,6 +494,7 @@ class Service:
 
     def create_lora_training_client(self, model: str, **options: Any) -> Done:
         assert model == MODEL
+        self.about = options["user_metadata"]
         return Done(self)
 
     async def sample(self, prompt: Any, num_samples: int, sampling_params: Any) -> Any:
@@ -537,6 +552,7 @@ def test_the_cookbooks_training_loop_trains_on_our_runs(
 ) -> None:
     service = train_offline(monkeypatch, tmp_path)
     assert service.steps == 2  # three tasks, two at a time
+    assert json.loads(service.about["renderer_config"]) == RENDERER.to_config()
     first, second = service.trained
     assert (len(first), len(second)) == (8, 4)  # one row for each run
     advantages = {round(a, 2) for r in first for a in r.loss_fn_inputs["advantages"].tolist()}
@@ -633,7 +649,7 @@ def test_an_estimate_leaves_the_tasks_to_train_on(monkeypatch: pytest.MonkeyPatc
     once = Training(
         build_agent, iter(TASKS), reward=Reward(refund_made), world=shop, test=iter(TASKS[:1])
     )
-    tasks = AgentTasks(setup=once, model_name=MODEL, renderer_name=KEEPS_THINKING, batch_size=2)
+    tasks = AgentTasks(setup=once, model_name=MODEL, renderer=RENDERER, batch_size=2)
     tasks.estimate(policy=Plays(careful))
     train_set, test_set = asyncio.run(tasks())
     assert test_set is not None and (len(train_set.loops), len(test_set.loops)) == (3, 1)

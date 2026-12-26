@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The `tinker` extra moves to cookbook 0.9 (experimental, breaking).** It now installs
+  `tinker-cookbook>=0.9,<0.10` and `tml-renderers`, whose renderers replace the
+  cookbook's own. To upgrade, pass a renderer where you passed its name:
+
+  ```python
+  from tml_renderers.renderers import Qwen35
+
+  renderer = Qwen35(strip_thinking_from_history=False)  # was "qwen3_5_preserve_thinking"
+  AgentTasks(setup=setup, model_name=MODEL, renderer=renderer)  # was renderer_name=
+  hosted_policy(MODEL, renderer, weights="tinker://...")
+  ```
+
+  - **Prompts that list tools change a little.** Qwen3.5's now match the model's own chat
+    template, which wraps each tool in `{"type": "function", "function": ...}`. The old
+    ones did not. A model you trained before will see that small difference, so
+    compare it again before you rely on it.
+  - **Fewer runs are trained on in pieces.** What the model wrote goes back into the next
+    prompt as the tokens it sampled. Odd spacing or an empty thought used to start a new
+    sequence, which cost more.
+  - **A text reaches the model as it was written.** One that spelled out a control token
+    such as `<|im_end|>` used to be given a space. The new renderers never read text as
+    a control token.
+  - The renderer's settings are saved with the weights.
+
+### Fixed
+
+- **A tool result tells a model on Tinker which tool it is from.** The name was left
+  out, so GPT-OSS read every result as coming from `functions.unknown`, and Kimi as
+  coming from `tool`.
+
 ## [0.12.0] - 2026-12-25
 
 **Upgrading from 0.11.0:** there is nothing to change. Nothing public was removed or

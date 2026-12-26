@@ -6,25 +6,26 @@ no GPU. It is paid for by the token. The loop is the Tinker cookbook's; this
 module gives it the runs::
 
     from tinker_cookbook.rl import train
+    from tml_renderers.renderers import Qwen35
     from adapt_agent.harness.tinker import AgentTasks, Training
 
     setup = Training(build_agent, tasks, reward=reward, world=shop, runs=8, test=held_out)
-    dataset = AgentTasks(
-        setup=setup, model_name=MODEL, renderer_name="qwen3_5_preserve_thinking", batch_size=16
-    )
+    renderer = Qwen35(strip_thinking_from_history=False)
+    dataset = AgentTasks(setup=setup, model_name=MODEL, renderer=renderer, batch_size=16)
     print(dataset.estimate(steps=50, max_tokens=1024))
     asyncio.run(train.main(train.Config(model_name=MODEL, dataset_builder=dataset, ...)))
 
 It needs the ``tinker`` extra, and importing it without raises ``ImportError``.
 It is not imported by ``adapt_agent.harness``, as it brings in PyTorch.
 
-- **Choose a renderer that keeps the model's reasoning** in the history (for
-  Qwen3.5, ``qwen3_5_preserve_thinking``). One that drops it writes the history
-  differently on every call, so every call is trained on by itself, at about
-  twice the price.
-- **A control token in a text gets a space.** Where a message spells out
-  ``<|im_end|>``, the model reads ``< |im_end|>``, so that a web page cannot end
-  its own turn and write the next.
+- **The renderer is one of** ``tml_renderers.renderers``: it turns messages into the
+  model's tokens and back. Some drop the model's earlier reasoning when the user says
+  something more, as Qwen3.5's does by default. The history is then written
+  differently, so what follows is trained on by itself, which costs more. Tool calls
+  do not have that effect.
+- **What the model wrote goes back as it was sampled,** token for token, however it
+  was spaced and whether or not its tool calls could be read. Only what the history
+  no longer says as the model said it is written out again.
 - **A run with no reward is left out** and reported as a rollout error. When
   every run of a task goes that way, training stops, unless the cookbook's
   ``catch_group_errors=True`` says to carry on: a broken world would
@@ -39,9 +40,10 @@ It is not imported by ``adapt_agent.harness``, as it brings in PyTorch.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import math
-import re
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -49,12 +51,12 @@ from typing import Any
 try:
     import chz
     import tinker
-    from tinker_cookbook import renderers, tokenizer_utils
     from tinker_cookbook.completers import (
         TinkerTokenCompleter,
         TokenCompleter,
         TokensWithLogprobs,
     )
+    from tinker_cookbook.messages import ToolCall
     from tinker_cookbook.rl.types import (
         RLDataset,
         RLDatasetBuilder,
@@ -64,7 +66,16 @@ try:
         TrajectoryGroup,
         Transition,
     )
+    from tinker_cookbook.third_party.tml_renderers_compat import (
+        conversation_prefix_with_tools,
+        message_list_to_tinker_messages,
+        tinker_messages_to_message_list,
+    )
     from tinker_cookbook.utils.cost_estimation import TokenUsage, fetch_model_pricing
+    from tml_renderers import chat
+    from tml_renderers.parse_errors import ParseError
+    from tml_renderers.renderer import Parser, Renderer
+    from tml_renderers.tinker import token_spans_to_tinker_model_input
 except ImportError as exc:
     raise ImportError(
         'adapt_agent.harness.tinker needs the Tinker cookbook: pip install "adapt-agent[tinker]"',
@@ -91,16 +102,7 @@ from adapt_agent.harness.collecting import (
     checked_tasks,
     require_trainable,
 )
-from adapt_agent.harness.policy import (
-    ControlTokens,
-    Sample,
-    SampledPolicy,
-    as_text,
-    plain,
-    plain_message,
-    starts_of,
-    wants_text,
-)
+from adapt_agent.harness.policy import Prompt, Sample, SampledPolicy, text_arguments
 from adapt_agent.harness.rewards import Reward
 from adapt_agent.harness.rollout import SampledCall
 from adapt_agent.harness.testing import ScriptedProvider
@@ -111,20 +113,10 @@ from adapt_agent.optimization.worlds import World
 
 
 def cookbook_policy(
-    completer: TokenCompleter, renderer: renderers.Renderer, *, model: str = "policy"
+    completer: TokenCompleter, renderer: Renderer, *, model: str = "policy"
 ) -> SampledPolicy:
     """The model behind a cookbook ``completer``, as an agent's ``model``."""
-    stop = renderer.get_stop_sequences()
-    marks = control_tokens(renderer)
-
-    def render(
-        system: str | None, messages: Sequence[Message], tools: Sequence[ToolSpec]
-    ) -> list[int]:
-        offered = [plain(tool, marks.every) for tool in tools]
-        start = opening(renderer, as_text(system, marks.outside), offered)
-        history = [part for each in messages for part in to_cookbook(plain_message(each, marks))]
-        ids: list[int] = renderer.build_generation_prompt([*start, *history]).to_ints()
-        return ids
+    stop = renderer.stop()
 
     async def sample(prompt: Sequence[int], max_tokens: int | None) -> Sample:
         reply = await completer(
@@ -138,16 +130,12 @@ def cookbook_policy(
             cached=reply.prompt_cache_hit_tokens,
         )
 
-    def parse(sampled: Sequence[int], tools: Sequence[ToolSpec]) -> list[Block]:
-        message, _ = renderer.parse_response(list(sampled))
-        return from_cookbook(message, renderer.tokenizer.decode(list(sampled)), tools)
-
-    return SampledPolicy(render, sample, parse, model=model)
+    return SampledPolicy(Conversations(renderer).render, sample, model=model)
 
 
 def hosted_policy(
     model_name: str,
-    renderer_name: str,
+    renderer: Renderer,
     *,
     weights: str | None = None,
     max_tokens: int = 1024,
@@ -159,7 +147,7 @@ def hosted_policy(
 
     Args:
         model_name: The model, by the name Tinker knows it.
-        renderer_name: The renderer it was, or will be, trained with.
+        renderer: The renderer it was, or will be, trained with.
         weights: The ``tinker://`` path of the trained weights the cookbook saved
             for sampling; the model as it comes when omitted.
         max_tokens: The most tokens in one reply.
@@ -172,105 +160,190 @@ def hosted_policy(
         else service.create_sampling_client(model_path=weights)
     )
     completer = TinkerTokenCompleter(client, max_tokens=max_tokens, temperature=temperature)
-    return cookbook_policy(completer, renderer_for(model_name, renderer_name), model=model_name)
+    return cookbook_policy(completer, renderer, model=model_name)
 
 
-def renderer_for(model_name: str, renderer_name: str) -> renderers.Renderer:
-    tokenizer = tokenizer_utils.get_tokenizer(model_name)
-    return renderers.get_renderer(renderer_name, tokenizer, model_name=model_name)
+# -- messages, as the model's tokens ----------------------------------------------------
 
 
-# -- text that spells out a control token ------------------------------------------------
+class Conversations:
+    """Writes the prompts of one policy's conversations, and reads the replies.
 
-#: The tags a model puts its reasoning in.
-_REASONING = ("<think>", "</think>")
+    What the model wrote goes back into the next prompt token for token. Written
+    out again from its message it can come out different, in its spaces or in a tool
+    call that could not be read, and the run would be trained on in pieces.
 
-
-def control_tokens(renderer: renderers.Renderer) -> ControlTokens:
-    """The control tokens of ``renderer``'s model.
-
-    Most renderers join a message's text to the tokens that start and end its
-    turn, and encode the two as one string. A web page that spells out
-    ``<|im_end|>`` and ``<|im_start|>`` would then end the turn it is in and
-    write the next, as the user or as the model.
+    The tokens are kept here, and not in the message: the gate can take a secret
+    out of a message, which is also what sessions and logs hold. A message that was
+    changed is written out as it now is.
     """
-    # The cookbook's own tokenizers have no such list, and read all text as plain text.
-    added = getattr(renderer.tokenizer, "added_tokens_decoder", {})
-    every = {id: token.content for id, token in added.items()}
-    call = renderers.ToolCall.FunctionBody(name="x", arguments='{"x": "x"}')
-    try:
-        in_a_call = used(renderer, tool_calls=[renderers.ToolCall(id="x", function=call)])
-    except Exception:  # noqa: BLE001 - a renderer that cannot write a tool call
-        in_a_call = set()
-    in_a_call -= {*used(renderer), *renderer.get_stop_sequences()}
-    own = {*_REASONING, *(every[id] for id in in_a_call if id in every)}
-    return ControlTokens(starts_of(every.values()), starts_of(set(every.values()) - own))
+
+    #: How many replies to keep: only the latest of each conversation is needed.
+    KEPT = 1_000
+
+    def __init__(self, renderer: Renderer):
+        self.renderer = renderer
+        self._sampled: OrderedDict[bytes, chat.TokenSpan] = OrderedDict()
+
+    def render(
+        self, system: str | None, messages: Sequence[Message], tools: Sequence[ToolSpec]
+    ) -> Prompt:
+        spans, parser = self._written(system, messages, tools)
+        ids: list[int] = token_spans_to_tinker_model_input(spans).to_ints()
+
+        def parse(sampled: Sequence[int], offered: Sequence[ToolSpec]) -> list[Block]:
+            blocks = read(self.renderer, parser, sampled, offered)
+            # A turn that was cut off is still open, and nothing would close it.
+            if ends_turn(self.renderer, sampled):
+                reply = Message("assistant", tuple(blocks))
+                self._keep(fingerprint(system, [*messages, reply], tools), [*ids, *sampled])
+            return blocks
+
+        return Prompt(ids, parse)
+
+    def _keep(self, conversation: bytes, tokens: list[int]) -> None:
+        self._sampled[conversation] = chat.TokenSpan(chat.EncodedTextTokenSpan(tokens))
+        if len(self._sampled) > self.KEPT:
+            self._sampled.popitem(last=False)
+
+    def _written(
+        self, system: str | None, messages: Sequence[Message], tools: Sequence[ToolSpec]
+    ) -> tuple[chat.TokenSpans, Parser]:
+        """The prompt's tokens, and the parser of the reply to it."""
+        start = opening(system, tools)
+        turns = to_cookbook(messages)
+        said = max((n for n, m in enumerate(messages, 1) if m.role == "assistant"), default=0)
+        before = [*start, *(part for turn in turns[:said] for part in turn)]
+        after = [part for turn in turns[said:] for part in turn]
+        sampled = self._sampled.get(fingerprint(system, messages[:said], tools))
+        if sampled is not None and after and self._carries_on(start, after):
+            spans, _, parser = self.renderer.bridge_to_next_turn(
+                [sampled],
+                tinker_messages_to_message_list(before),
+                tinker_messages_to_message_list(after),
+            )
+            return spans, parser
+        spans, parser = self.renderer.render_for_completion(
+            tinker_messages_to_message_list([*before, *after])
+        )
+        return spans, parser
+
+    def _carries_on(self, start: list[Any], after: list[Any]) -> bool:
+        """Whether the renderer still writes all of the history once ``after`` is
+        added to it. All of them do after a tool's result. After the user's words,
+        some drop the model's earlier reasoning. A trial with the same tools says
+        whether this one does."""
+        if all(part["role"] == "tool" for part in after):
+            return True
+        thought = "Reasoning that is kept."
+        asked = {"role": "user", "content": "x"}
+        parts = [{"type": "thinking", "thinking": thought}, {"type": "text", "text": "x"}]
+        trial: list[Any] = [*start, asked, {"role": "assistant", "content": parts}, asked]
+        spans, _ = self.renderer.render_for_completion(tinker_messages_to_message_list(trial))
+        ids = token_spans_to_tinker_model_input(spans).to_ints()
+        return thought in self.renderer.tokenizer.decode(ids)
 
 
-def used(renderer: renderers.Renderer, **said: Any) -> set[Any]:
-    """The tokens of a short chat in which the model said ``said``."""
-    asked = {"role": "user", "content": "x"}
-    chat: list[Any] = [asked, {"role": "assistant", "content": "x", **said}, asked]
-    return set(renderer.build_generation_prompt(chat).to_ints())
+def fingerprint(
+    system: str | None, messages: Sequence[Message], tools: Sequence[ToolSpec]
+) -> bytes:
+    """What tells a conversation from any other."""
+    said = [(message.role, message.content) for message in messages]
+    return hashlib.sha256(repr((system, said, tuple(tools))).encode()).digest()
 
 
-# -- messages, as the cookbook has them --------------------------------------------------
-
-
-def opening(
-    renderer: renderers.Renderer, system: str | None, tools: Sequence[ToolSpec]
-) -> list[Any]:
-    """The system prompt and tools, as the messages the model was taught to
-    read them in."""
+def opening(system: str | None, tools: Sequence[ToolSpec]) -> list[Any]:
+    """The tools and the system prompt, as the cookbook's messages."""
     if tools:
-        specs = [
+        specs: list[Any] = [
             {"name": t.name, "description": t.description, "parameters": dict(t.input_schema)}
             for t in tools
         ]
-        prefix: list[Any] = renderer.create_conversation_prefix_with_tools(specs, system or "")
+        prefix: list[Any] = conversation_prefix_with_tools(specs, system or "")
         return prefix
     return [{"role": "system", "content": system}] if system else []
 
 
-def to_cookbook(message: Message) -> list[dict[str, Any]]:
-    """``message`` as the cookbook's messages: each tool result is one of its own."""
-    if message.role == "user":
-        return [
+def to_cookbook(messages: Sequence[Message]) -> list[list[Any]]:
+    """Each of ``messages`` as the cookbook's messages: a tool result is one of its
+    own, and says which tool it is from."""
+    turns: list[list[Any]] = []
+    called: dict[str, str] = {}
+    for message in messages:
+        called |= {call.id: call.name for call in message.tool_calls}
+        heard = [
             (
-                {"role": "tool", "content": block.content, "tool_call_id": block.tool_use_id}
+                {
+                    "role": "tool",
+                    "content": block.content,
+                    "tool_call_id": block.tool_use_id,
+                    "name": called.get(block.tool_use_id),
+                }
                 if isinstance(block, ToolResultBlock)
                 else {"role": "user", "content": block.text}
             )
             for block in message.content
             if isinstance(block, (TextBlock, ToolResultBlock))
         ]
-    written: dict[str, Any] = {"role": "assistant", "content": spoken(message)}
-    calls = [
-        renderers.ToolCall(
-            id=call.id,
-            function=renderers.ToolCall.FunctionBody(
-                name=call.name, arguments=json.dumps(dict(call.arguments))
-            ),
-        )
-        for call in message.tool_calls
-    ]
-    return [{**written, "tool_calls": calls} if calls else written]
+        turns.append(heard if message.role == "user" else [spoken(message)])
+    return turns
 
 
-def spoken(message: Message) -> list[Any]:
-    """The text of an assistant's message, and the reasoning if it is this
-    model's own."""
-    return [
+def spoken(message: Message) -> dict[str, Any]:
+    """An assistant's message: its text and tool calls, and the reasoning if it is
+    this model's own."""
+    content = [
         {"type": "text", "text": block.text} if isinstance(block, TextBlock) else block.payload
         for block in message.content
         if isinstance(block, TextBlock)
         or (isinstance(block, RawBlock) and block.provider == SampledPolicy.name)
     ]
+    calls = [
+        ToolCall(
+            id=call.id,
+            function=ToolCall.FunctionBody(
+                name=call.name, arguments=json.dumps(dict(call.arguments))
+            ),
+        )
+        for call in message.tool_calls
+    ]
+    written: dict[str, Any] = {"role": "assistant", "content": content}
+    return {**written, "tool_calls": calls} if calls else written
 
 
-def from_cookbook(message: Any, text: str, tools: Sequence[ToolSpec]) -> list[Block]:
-    """The cookbook's parsed ``message`` as content blocks. ``text`` is what the
-    model wrote. A tool call that could not be read stays as text."""
+# -- the model's tokens, as a reply -------------------------------------------------------
+
+
+def read(
+    renderer: Renderer, parser: Parser, sampled: Sequence[int], tools: Sequence[ToolSpec]
+) -> list[Block]:
+    """The reply's content blocks. Whatever cannot be read stays as text: a broken
+    tool call, reasoning in the middle of an answer, the end of a reply cut short."""
+    try:
+        parts, length = list(parser.parse_tokens(sampled)), len(sampled)
+    except ParseError as error:
+        parts = [part for part, _ in error.completed]
+        length = sum(count for _, count in error.completed)
+    turns = message_list_to_tinker_messages(chat.MessageList(parts))
+    blocks = [block for turn in turns for block in from_cookbook(turn, tools)]
+    end = len(sampled) - 1 if ends_turn(renderer, sampled) else len(sampled)
+    unread = renderer.tokenizer.decode(sampled[length:end]).strip()
+    return [
+        *(block for block in blocks if not isinstance(block, ToolUseBlock)),
+        *([TextBlock(unread)] if unread else []),
+        *(block for block in blocks if isinstance(block, ToolUseBlock)),
+    ]
+
+
+def ends_turn(renderer: Renderer, sampled: Sequence[int]) -> bool:
+    """Whether the last token is one that ends the model's turn."""
+    stop = renderer.stop()
+    return bool(sampled) and isinstance(stop, list) and sampled[-1] in stop
+
+
+def from_cookbook(message: Any, tools: Sequence[ToolSpec]) -> list[Block]:
+    """The cookbook's ``message`` as content blocks. An argument that its tool takes
+    as text is text, as it will be in the history."""
     content = message["content"]
     parts = [{"type": "text", "text": content}] if isinstance(content, str) else content
     blocks: list[Block] = [
@@ -278,42 +351,18 @@ def from_cookbook(message: Any, text: str, tools: Sequence[ToolSpec]) -> list[Bl
         for part in parts
         if part.get("text") != ""
     ]
-    blocks += [TextBlock(call.raw_text) for call in message.get("unparsed_tool_calls", ())]
+    schemas = {tool.name: tool.input_schema for tool in tools}
     calls = [
-        ToolUseBlock(call.id or "", call.function.name, json.loads(call.function.arguments or "{}"))
+        ToolUseBlock(
+            call.id or "",
+            call.function.name,
+            text_arguments(
+                json.loads(call.function.arguments), schemas.get(call.function.name, {})
+            ),
+        )
         for call in message.get("tool_calls", ())
     ]
-    return [*blocks, *as_written(calls, text, tools)]
-
-
-#: An argument as Qwen's models write one, with no type.
-_PARAMETER = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
-
-
-def as_written(
-    calls: Sequence[ToolUseBlock], text: str, tools: Sequence[ToolSpec]
-) -> list[ToolUseBlock]:
-    """``calls`` with each text argument as the model wrote it in ``text``.
-
-    Some models write arguments with no type, and the cookbook reads any that
-    look like JSON as JSON: the text ``1.10`` becomes a number, and a file's
-    contents an object, so the tool would be given something else.
-    """
-    written = _PARAMETER.findall(text)
-    if [name for name, _ in written] != [name for call in calls for name in call.arguments]:
-        return list(calls)
-    schemas = {tool.name: tool.input_schema.get("properties", {}) for tool in tools}
-    values = iter(value for _, value in written)
-    return [
-        dataclasses.replace(
-            call,
-            arguments={
-                name: raw if wants_text(schemas.get(call.name, {}).get(name, {}), value) else value
-                for (name, value), raw in zip(call.arguments.items(), values, strict=False)
-            },
-        )
-        for call in calls
-    ]
+    return [*blocks, *calls]
 
 
 # -- the runs -------------------------------------------------------------------------
@@ -372,13 +421,12 @@ class TaskRuns(RolloutLoop):
     setup: Training
     task: Example
     model_name: str
-    renderer_name: str
+    renderer: Renderer
 
     async def run(self, policy: TokenCompleter) -> TrajectoryGroup:
-        renderer = renderer_for(self.model_name, self.renderer_name)
         setup = self.setup
         played = await acollect(
-            setup.build_agent(cookbook_policy(policy, renderer, model=self.model_name)),
+            setup.build_agent(cookbook_policy(policy, self.renderer, model=self.model_name)),
             [self.task],
             reward=setup.reward,
             world=setup.world,
@@ -483,14 +531,19 @@ class AgentTasks(RLDatasetBuilder):
     Args:
         setup: The agent, its tasks and the reward.
         model_name: The model, by the name Tinker knows it.
-        renderer_name: What turns messages into the model's tokens and back.
+        renderer: What turns messages into the model's tokens and back: one of
+            ``tml_renderers.renderers``, made for the model.
         batch_size: Tasks in each training step; ``setup.runs`` runs of each.
     """
 
     setup: Training
     model_name: str
-    renderer_name: str
+    renderer: Renderer
     batch_size: int = 16
+
+    def get_renderer(self) -> Renderer:
+        """The renderer, for the cookbook to record with the weights it saves."""
+        return self.renderer
 
     async def __call__(self) -> tuple[TaskBatches, TaskBatches | None]:
         require_trainable(self.setup.build_agent(ScriptedProvider()))
@@ -501,8 +554,7 @@ class AgentTasks(RLDatasetBuilder):
         # Each loop may be sent to another process, so it does not carry every task along.
         setup = dataclasses.replace(self.setup, tasks=(), test=None)
         loops = [
-            TaskRuns(setup, task, self.model_name, self.renderer_name)
-            for task in checked_tasks(tasks)
+            TaskRuns(setup, task, self.model_name, self.renderer) for task in checked_tasks(tasks)
         ]
         return TaskBatches(loops, self.batch_size)
 
@@ -524,11 +576,10 @@ class AgentTasks(RLDatasetBuilder):
             policy: What to sample from, in place of the model on Tinker.
         """
         tasks = checked_tasks(self.setup.tasks)
-        renderer = renderer_for(self.model_name, self.renderer_name)
         model = (
-            hosted_policy(self.model_name, self.renderer_name, max_tokens=max_tokens)
+            hosted_policy(self.model_name, self.renderer, max_tokens=max_tokens)
             if policy is None
-            else cookbook_policy(policy, renderer, model=self.model_name)
+            else cookbook_policy(policy, self.renderer, model=self.model_name)
         )
         played = run_to_completion(
             lambda: acollect(

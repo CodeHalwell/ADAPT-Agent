@@ -1205,6 +1205,11 @@ Differences from the plan below:*
 - *`compare()` is not tied to Tinker: it compares any agents.*
 - *The CI job runs the cookbook's whole training loop, and not only its rollout
   and data classes, against a stand-in for the service.*
+- *Moved to tinker-cookbook 0.9 on 26 December 2026. A renderer is now an object from
+  `tml-renderers`, and not a name. It reads text arguments as text by itself, and no
+  text it is given can become a control token, so our own fixes for both are gone. What
+  the model wrote goes back as the tokens it sampled, so odd spacing or a broken call no
+  longer splits a run.*
 - *A check's failures are logged for every run. The cookbook averages a measure
   over the runs that report it, so reporting failures alone would always read as
   all of them.*

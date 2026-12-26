@@ -292,8 +292,10 @@ and `compare` can then hold the trained model to it.
 
 1. Get the reward past `check_reward`, and keep some tasks back.
 2. `adapt_agent.harness.tinker`: `Training(build_agent, tasks, reward=, world=, runs=8, test=held_out)`,
-   then `AgentTasks(setup=, model_name=, renderer_name=, batch_size=)`, which is the
-   `dataset_builder` of the cookbook's own `train.Config`.
+   then `AgentTasks(setup=, model_name=, renderer=, batch_size=)`, which is the
+   `dataset_builder` of the cookbook's own `train.Config`. The renderer is one of
+   `tml_renderers.renderers`, made for the model: for Qwen3.5,
+   `Qwen35(strip_thinking_from_history=False)`.
 3. `AgentTasks.estimate(steps=, max_tokens=)` plays a few paid runs and prices the
    rest. **Training costs money: show the user the estimate and get their go-ahead
    before `train.main`.**
@@ -302,9 +304,9 @@ and `compare` can then hold the trained model to it.
 
 - Everything the model reads and writes goes to Tinker, what the gate withheld
   included.
-- A text that spells out a control token (`<|im_end|>`) reaches the model with a space
-  in it, so that no tool result can end its turn and write another. If you write
-  `render` for another trainer, encode what a message says as plain text.
+- If you write `render` for another trainer, encode what a message says as plain text,
+  or a tool result that spells out a control token (`<|im_end|>`) can end its turn and
+  write another. On Tinker the renderer sees to it.
 - A task that is always or never solved teaches nothing. `collect(agent, tasks,
   reward=, world=, runs=8).summary()` lists those.
 - For another trainer, `SampledPolicy(render, sample, parse)` as the model puts the
