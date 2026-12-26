@@ -29,12 +29,16 @@ from adapt_agent.optimization.dataset import Example, GoldenDataset
 from adapt_agent.optimization.evaluation import EvaluationHarness
 from adapt_agent.optimization.extractors import extract_usage
 from adapt_agent.optimization.judge import LLMJudge, VerdictCache
+from adapt_agent.optimization.metrics import exact_match
+from adapt_agent.optimization.optimizers import CoordinateAscentOptimizer
+from adapt_agent.optimization.parameters import Parameter, ParameterKind
 from adapt_agent.optimization.pricing import (
     clear_model_prices,
     model_price,
     set_model_prices,
     usage_cost,
 )
+from adapt_agent.optimization.proposers import Proposer
 from adapt_agent.optimization.providers import (
     AnthropicProvider,
     EchoProvider,
@@ -43,6 +47,8 @@ from adapt_agent.optimization.providers import (
     RateLimiter,
     TokenUsage,
 )
+from adapt_agent.optimization.retry import RetryPolicy
+from adapt_agent.optimization.target import OptimizableAgent
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +72,8 @@ class _Scripted(ModelProvider):
         reply = self.replies[self.calls % len(self.replies)]
         self.calls += 1
         self._record_usage(100, 10)
+        if isinstance(reply, Exception):
+            raise reply
         return reply
 
 
@@ -377,6 +385,86 @@ def test_judge_cost_reaches_the_evaluation_report():
     report = harness.evaluate(lambda text: text, GoldenDataset(rows))
     assert report.usage["judge_cost_usd"] == pytest.approx(5 * 0.002)
     assert report.usage["judge_input_tokens"] == 500
+
+
+def test_every_grading_of_a_row_reaches_the_evaluation_report():
+    """With ``samples=3`` only the last of the three gradings was counted."""
+    set_model_prices({"judge-model": (10.0, 100.0)})
+    provider = _Scripted([score(6), "no verdict here", score(8)])
+    metric = LLMJudge(provider, samples=3).as_metric("quality")
+    rows = GoldenDataset([Example(inputs=f"q{i}", expected=None) for i in range(2)])
+    report = EvaluationHarness([metric]).evaluate(lambda text: text, rows)
+    assert provider.calls == 6
+    assert report.usage["judge_cost_usd"] == pytest.approx(6 * 0.002)
+    assert (report.usage["judge_input_tokens"], report.usage["judge_output_tokens"]) == (600, 60)
+    assert [row.usage["judge_input_tokens"] for row in report.results] == [300, 300]
+
+
+def test_a_metric_that_grades_twice_is_charged_for_both():
+    judge = LLMJudge(_Scripted([score(8)]))
+
+    def twice(output, expected):
+        return (judge.score("helpful?", output).score + judge.score("polite?", output).score) / 2
+
+    twice.judge = judge
+    rows = GoldenDataset([Example(inputs="q", expected=None)])
+    report = EvaluationHarness([twice]).evaluate(lambda text: text, rows)
+    assert report.usage["judge_input_tokens"] == 200
+
+
+def test_a_verdict_carries_its_own_usage_and_leaves_the_count_so_far_alone():
+    provider = _Scripted([score(8), RuntimeError("overloaded"), score(6)])
+    provider._reset_thread_usage()
+    provider.complete("something else")
+    judge = LLMJudge(provider, retry=RetryPolicy(attempts=1))
+    with pytest.raises(RuntimeError, match="overloaded"):
+        judge.score("q", "a", propagate_transient=True)
+    assert provider._thread_usage().calls == 2  # the grading that failed was paid for as well
+    assert judge.score("q", "a").usage.calls == 1
+    assert provider._thread_usage().calls == 3
+
+
+def test_a_grading_that_reports_no_usage_leaves_the_count_so_far_alone():
+    provider = _Scripted([score(8)])
+    provider._reset_thread_usage()
+    provider._record_usage(100, 10)
+    with provider._own_usage():
+        assert provider._thread_usage() is None
+    assert provider._thread_usage().input_tokens == 100
+
+
+def test_every_grading_counts_towards_an_optimisers_budget():
+    """A proposer that asks a judge with ``samples=3``: one call to it costs three."""
+    set_model_prices({"judge-model": (10.0, 100.0)})
+    provider = _Scripted([score(8)])
+    judge = LLMJudge(provider, samples=3)
+
+    class Graded(Proposer):
+        def supports(self, parameter):
+            return True
+
+        def propose(self, ctx):
+            ctx.metered(judge).score("q", "a")
+            return ["p1"]
+
+    values = {"prompt": "p0"}
+    agent = OptimizableAgent(
+        lambda q: values["prompt"],
+        parameters=[
+            Parameter(
+                name="prompt",
+                kind=ParameterKind.PROMPT,
+                getter=lambda: values["prompt"],
+                setter=lambda value: values.__setitem__("prompt", value),
+            )
+        ],
+    )
+    rows = GoldenDataset([Example(inputs=f"q{i}", expected="p1") for i in range(4)])
+    result = CoordinateAscentOptimizer(
+        EvaluationHarness([exact_match()]), proposers=[Graded()], rounds=1
+    ).optimize(agent, rows)
+    assert provider.calls == 3 * result.usage["proposer_calls"]
+    assert result.usage["proposer_cost_usd"] == pytest.approx(provider.calls * 0.002)
 
 
 def test_a_token_only_agent_result_gets_a_cost():

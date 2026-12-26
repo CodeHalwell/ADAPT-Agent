@@ -201,6 +201,7 @@ _TESTS_JUDGE = tests("judge_reply_time", "optimize_judge")
 _TESTS_JUDGE_NAMES = tests("judges_without_a_name")
 _TESTS_JUDGE_QUOTATIONS = tests("judge_quotations")
 _TESTS_LONG_MARKS = tests("long_mark_runs")
+_TESTS_JUDGE_COST = tests("judge_reliability_and_cost")
 _TESTS_MODEL_ADDRESSES = tests("model_addresses")
 _TESTS_NUMBERS = tests("number_reading")
 _TESTS_THREADS = tests("threads")
@@ -4731,6 +4732,23 @@ MUTANTS: tuple[Mutant, ...] = (
         "classifier(input_text)",
         "nor does a classifier that has a time limit",
         tests=_TESTS_THREADS,
+    ),
+    # ----------------------------------------------- what a judge's calls cost
+    Mutant(
+        "judge-usage-last-grading-only",
+        _PROVIDERS,
+        "                self._thread_local.usage = before if spent is None else before.plus(spent)\n",
+        "                pass\n",
+        "with samples=3 all three gradings are counted, in the report and towards a budget",
+        tests=_TESTS_JUDGE_COST,
+    ),
+    Mutant(
+        "judge-usage-counted-twice",
+        _PROVIDERS,
+        "        before = self._thread_usage()\n        self._reset_thread_usage()\n",
+        "        before = self._thread_usage()\n",
+        "a verdict's usage is its own grading's, and is added to the count once",
+        tests=_TESTS_JUDGE_COST,
     ),
     # ------------------------------------------- a model that is a web address
     Mutant(

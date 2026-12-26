@@ -57,6 +57,7 @@ Examples::
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import importlib
 import inspect
@@ -69,7 +70,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -982,6 +983,22 @@ class ModelProvider(ABC):
         last. This is per thread: reset, call, read.
         """
         return getattr(self._thread_local, "usage", None)
+
+    @contextlib.contextmanager
+    def _own_usage(self) -> Iterator[None]:
+        """While open, :meth:`_thread_usage` is what the block has spent and no more.
+
+        The block's spend is then added to what the thread had spent before it, so
+        code that is counting around the block still counts all of it.
+        """
+        before = self._thread_usage()
+        self._reset_thread_usage()
+        try:
+            yield
+        finally:
+            spent = self._thread_usage()
+            if before is not None:
+                self._thread_local.usage = before if spent is None else before.plus(spent)
 
     def _checked_text(
         self,

@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A plain tool that waited for a cancelled job in a pool
   (`concurrent.futures.CancelledError`) cancelled the agent's whole run. Now only that
   call fails.
+- **Only a judge's last grading counted.** With `samples=3` the report showed a third of
+  the judge's tokens and cost, and a metric that grades twice showed half. `max_cost`,
+  `max_tokens` and a `judge_cost` constraint use those numbers, so a search could spend
+  three times its budget. All of them are now counted: expect a higher `judge_cost_usd`
+  for the same work, and a search with a budget to stop sooner.
 
 ## [0.13.0] - 2026-12-27
 
