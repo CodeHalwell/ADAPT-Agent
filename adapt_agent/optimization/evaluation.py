@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.exceptions import AdaptError, FatalEvaluationError
 from adapt_agent.optimization.dataset import Example, GoldenDataset
 from adapt_agent.optimization.extractors import extract_output_text, usage_numbers
@@ -1356,7 +1357,7 @@ class EvaluationHarness:
         while True:
             try:
                 if held is not None:
-                    await asyncio.to_thread(held.open)
+                    await on_worker_thread(held.open)
                 return await self._acall_agent(runner, payload), attempt, None
             except asyncio.CancelledError:
                 raise
@@ -1498,7 +1499,7 @@ class EvaluationHarness:
             try:
                 return await self._arun_row(in_its_world, index, example, held)
             finally:
-                await asyncio.to_thread(held.close)
+                await on_worker_thread(held.close)
 
     async def _arun_row(
         self,
@@ -1522,7 +1523,7 @@ class EvaluationHarness:
         latency = time.perf_counter() - start
         if exc is not None:
             return self._error_result(index, example, latency, exc, attempts=attempts)
-        return await asyncio.to_thread(
+        return await on_worker_thread(
             in_world, self._score_one, index, example, run, latency, attempts
         )
 
@@ -1766,7 +1767,7 @@ class EvaluationHarness:
                     index, example, time.perf_counter() - start, exc, total_attempts, records
                 )
             records.append(
-                await asyncio.to_thread(
+                await on_worker_thread(
                     self._score_turn, index, example, position, turn, run, turn_start, history
                 )
             )

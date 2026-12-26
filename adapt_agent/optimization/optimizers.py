@@ -67,6 +67,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.exceptions import (
     BudgetExhaustedError,
     CheckpointMismatchError,
@@ -1641,7 +1642,7 @@ class Optimizer:
             except BaseException as exc:  # noqa: BLE001 -- re-raised on the caller's side
                 return None, exc
 
-        running = asyncio.ensure_future(asyncio.to_thread(work))
+        running = asyncio.ensure_future(on_worker_thread(work))
         cancelled: asyncio.CancelledError | None = None
         while True:
             try:

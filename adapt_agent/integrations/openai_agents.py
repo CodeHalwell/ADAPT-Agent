@@ -85,6 +85,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.governance import (
     ALLOW,
     ASK,
@@ -634,7 +635,7 @@ class _ToolGovernor:
         decision = self._decided_earlier(key, ctx)
         if decision is None:
             # In a worker: screening large arguments must not stall the loop.
-            decision = await asyncio.to_thread(self.call_decision, name, ctx.tool_arguments, ctx)
+            decision = await on_worker_thread(self.call_decision, name, ctx.tool_arguments, ctx)
         if self._call_action(decision, ctx, name, call_id, key) == ALLOW:
             return agents.ToolGuardrailFunctionOutput.allow(info(decision))
         return self._refusal(agents, decision, decision.reason)
@@ -665,7 +666,7 @@ class _ToolGovernor:
     async def _judge_result(self, agents: Any, data: Any) -> Any:
         """The output guardrail's verdict on one tool result."""
         ctx = data.context
-        decision = await asyncio.to_thread(self.result_decision, ctx.tool_name, data.output, ctx)
+        decision = await on_worker_thread(self.result_decision, ctx.tool_name, data.output, ctx)
         if decision.allowed:
             return agents.ToolGuardrailFunctionOutput.allow(info(decision))
         # Replaced, not merely flagged: the model is told a result was refused, never what it said.
@@ -690,7 +691,7 @@ class _ToolGovernor:
         async def needs_approval(run_context: Any, params: Any, call_id: str) -> bool:
             own = await setting_value(original, run_context, params, call_id)
             state = tool_state(run_context)
-            decision = await asyncio.to_thread(
+            decision = await on_worker_thread(
                 self.gate.check_tool_call, tool_name, params, state=state
             )
             key = call_key(tool_name, call_id, params)
@@ -781,7 +782,7 @@ class _ToolGovernor:
     async def _judge_where_it_runs(self, tool_name: str, payload: Any, call: _Call) -> None:
         """Raise unless the call may run: nobody can be asked about it any more."""
         context = call.context
-        decision = await asyncio.to_thread(self.call_decision, tool_name, payload, context)
+        decision = await on_worker_thread(self.call_decision, tool_name, payload, context)
         # Without an id there is no answer to look up; but the SDK runs no call that waits for one.
         answered = not call.id or is_approved(context, tool_name, call.id)
         if decision.resolve(approvals_supported=self.approvals and answered) == BLOCK:
@@ -1597,7 +1598,7 @@ class _LateAdditions:
             return
         name = tool_name(tool)
         for payload in call_payloads(tool, getattr(context, "tool_arguments", None)):
-            decision = await asyncio.to_thread(self.governor.call_decision, name, payload, context)
+            decision = await on_worker_thread(self.governor.call_decision, name, payload, context)
             raise_unless_approved(decision, context, name)
 
     async def tool_end(self, context: Any, tool: Any, result: Any) -> None:
@@ -1610,7 +1611,7 @@ class _LateAdditions:
             or is_governed_tool(tool, result=True, controls=self.controls)
         ):
             return
-        decision = await asyncio.to_thread(
+        decision = await on_worker_thread(
             self.governor.result_decision, tool_name(tool), result, context
         )
         if decision.blocked:
@@ -1645,7 +1646,7 @@ class _LateAdditions:
                 )
 
             async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
-                await asyncio.to_thread(late.judge_late_handoffs, context, response)
+                await on_worker_thread(late.judge_late_handoffs, context, response)
                 await call_inner(inner, "on_llm_end", context, agent, response, if_defined=True)
 
             async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
@@ -2018,7 +2019,7 @@ def governance_agent_hooks(
         async def on_llm_start(
             self, context: Any, agent: Any, system_prompt: Any, input_items: Any
         ) -> None:
-            await asyncio.to_thread(governance.model_input, context, input_items)
+            await on_worker_thread(governance.model_input, context, input_items)
             await call_inner(inner, "on_llm_start", context, agent, system_prompt, input_items)
 
         async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
@@ -2027,15 +2028,15 @@ def governance_agent_hooks(
 
         async def on_end(self, context: Any, agent: Any, output: Any) -> None:
             # Guardrails screen neither a handoff target's input nor its output: this is the output.
-            await asyncio.to_thread(governance.model_output, output)
+            await on_worker_thread(governance.model_output, output)
             await call_inner(inner, "on_end", context, agent, output)
 
         async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
-            await asyncio.to_thread(governance.tool_start, context, tool)
+            await on_worker_thread(governance.tool_start, context, tool)
             await call_inner(inner, "on_tool_start", context, agent, tool, if_defined=True)
 
         async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: Any) -> None:
-            await asyncio.to_thread(governance.tool_end, context, tool, result)
+            await on_worker_thread(governance.tool_end, context, tool, result)
             await call_inner(inner, "on_tool_end", context, agent, tool, result, if_defined=True)
 
         async def on_handoff(self, context: Any, agent: Any, source: Any) -> None:
@@ -2140,7 +2141,7 @@ def governance_run_hooks(
         async def on_llm_start(
             self, context: Any, agent: Any, system_prompt: Any, input_items: Any
         ) -> None:
-            await asyncio.to_thread(governance.model_input, context, input_items)
+            await on_worker_thread(governance.model_input, context, input_items)
             await call_inner(inner, "on_llm_start", context, agent, system_prompt, input_items)
 
         async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
@@ -2148,15 +2149,15 @@ def governance_run_hooks(
             await call_inner(inner, "on_llm_end", context, agent, response)
 
         async def on_agent_end(self, context: Any, agent: Any, output: Any) -> None:
-            await asyncio.to_thread(governance.model_output, output)
+            await on_worker_thread(governance.model_output, output)
             await call_inner(inner, "on_agent_end", context, agent, output)
 
         async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
-            await asyncio.to_thread(governance.tool_start, context, tool)
+            await on_worker_thread(governance.tool_start, context, tool)
             await call_inner(inner, "on_tool_start", context, agent, tool)
 
         async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: Any) -> None:
-            await asyncio.to_thread(governance.tool_end, context, tool, result)
+            await on_worker_thread(governance.tool_end, context, tool, result)
             await call_inner(inner, "on_tool_end", context, agent, tool, result)
 
         async def on_handoff(self, context: Any, from_agent: Any, to_agent: Any) -> None:
@@ -2497,7 +2498,7 @@ class GovernedStream:
     async def _screen(self, texts: list[Any]) -> None:
         """Screen one response's held text; cancel the run and raise if flagged."""
         try:
-            await asyncio.to_thread(self._scan, texts)
+            await on_worker_thread(self._scan, texts)
         except SecurityBlockedError:
             self._cancel()
             raise

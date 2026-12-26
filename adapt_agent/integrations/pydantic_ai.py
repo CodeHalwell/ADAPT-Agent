@@ -132,13 +132,13 @@ for an agent you did not build, pass the capability per run instead.
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import dataclasses
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.governance import (
     DEFAULT_MAX_SCAN_SECONDS,
     GovernanceGate,
@@ -508,7 +508,7 @@ class _GovernanceHooks:
         """
         texts, pending = self._unscreened_input(request_context)
         state = self._state(ctx, texts)
-        await asyncio.to_thread(self.gate.review_input, texts, state=state)
+        await on_worker_thread(self.gate.review_input, texts, state=state)
         await self._withdraw_refused_hosted_tools(ctx, request_context)
         for part in pending:
             self._screened[id(part)] = part
@@ -565,7 +565,7 @@ class _GovernanceHooks:
             ]
 
         kept = []
-        for tool, decision in zip(offered, await asyncio.to_thread(judge), strict=True):
+        for tool, decision in zip(offered, await on_worker_thread(judge), strict=True):
             self._observe(decision)
             if decision.resolve(approvals_supported=False) != "block":
                 kept.append(tool)
@@ -605,7 +605,7 @@ class _GovernanceHooks:
                 for part in hosted
             ]
 
-        for part, decision in zip(hosted, await asyncio.to_thread(review), strict=True):
+        for part, decision in zip(hosted, await on_worker_thread(review), strict=True):
             self._observe(decision)
             if decision.blocked:
                 raise SecurityBlockedError(decision.reason, list(decision.threats))
@@ -632,7 +632,7 @@ class _GovernanceHooks:
         bundle is not an answer (its calls are screened when they run).
         """
         if not isinstance(output, (str, self._pai.tools.DeferredToolRequests)):
-            await asyncio.to_thread(self.gate.review_output, output)
+            await on_worker_thread(self.gate.review_output, output)
         return output
 
     # -- tools ----------------------------------------------------------------
@@ -651,7 +651,7 @@ class _GovernanceHooks:
         forge it. It satisfies the ask and nothing else: the call has just been
         screened again, and a block still blocks.
         """
-        decision = await asyncio.to_thread(
+        decision = await on_worker_thread(
             self.gate.check_tool_call, tool_def.name, args, state=self._state(ctx, [])
         )
         self._observe(decision)
@@ -676,7 +676,7 @@ class _GovernanceHooks:
     async def after_tool_execute(
         self, ctx: Any, *, call: Any, tool_def: Any, args: Any, result: Any
     ) -> Any:
-        decision = await asyncio.to_thread(
+        decision = await on_worker_thread(
             self.gate.check_tool_result,
             tool_def.name,
             with_rendering(result),

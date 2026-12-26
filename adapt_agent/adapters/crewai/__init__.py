@@ -51,6 +51,7 @@ import inspect
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.adapters._governed import GovernedAdapter, Runner, _extract_prompt
 from adapt_agent.adversarial import AdversarialDefense
 from adapt_agent.core.governance import (
@@ -238,7 +239,7 @@ class CrewAIAdapter(GovernedAdapter):
             async for _ in value:
                 pass
             return value.result
-        return await asyncio.to_thread(self._drain, value)
+        return await on_worker_thread(self._drain, value)
 
     async def _scoped(self, governance: Any, awaitable: Any) -> Any:
         try:

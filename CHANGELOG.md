@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A plain function could hang an agent's run for ever.** On Python 3.11 and 3.12 a
+  tool that raised `StopIteration`, as `next()` on nothing does, never came back. Nor
+  did an approver, a model, a detector's classifier or an `around_*` hook that is a
+  plain function. The call now fails with a `RuntimeError`, as it does in an `async`
+  function.
+- A plain tool that waited for a cancelled job in a pool
+  (`concurrent.futures.CancelledError`) cancelled the agent's whole run. Now only that
+  call fails.
+
 ## [0.13.0] - 2026-12-27
 
 **Upgrading from 0.12.0:** if you do not use the `tinker` extra, there is nothing to

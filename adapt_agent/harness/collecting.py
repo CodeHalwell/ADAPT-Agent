@@ -38,6 +38,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.messages import ModelResponse, ToolUseBlock
 from adapt_agent.exceptions import AdaptError, SecurityBlockedError
 from adapt_agent.harness import loop
@@ -277,7 +278,7 @@ async def play(agent: Agent, task: Example, reward: Reward, world: World | None)
     grade = None
     error = None
     try:
-        deps = await asyncio.to_thread(held.open)
+        deps = await on_worker_thread(held.open)
         try:
             with held.for_call():
                 result = await loop.run(
@@ -288,12 +289,12 @@ async def play(agent: Agent, task: Example, reward: Reward, world: World | None)
         else:
             finished = require_finished(result)
             with showing(held):
-                grade = await asyncio.to_thread(in_world, reward.grade, finished, task, deps)
+                grade = await on_worker_thread(in_world, reward.grade, finished, task, deps)
     except Exception as exc:
         logger.warning("A run of %s has no reward: %s", task_name(task), describe(exc))
         error = describe(exc)
     finally:
-        await asyncio.to_thread(held.close)
+        await on_worker_thread(held.close)
     rollout = None if result is None else result.rollout
     if result is None and recorder is not None:
         rollout = recorder.rollout(complete=grade is not None)

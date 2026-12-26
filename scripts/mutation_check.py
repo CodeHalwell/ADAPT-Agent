@@ -77,6 +77,7 @@ _TEXT = "adapt_agent/security/_text.py"
 _DEADLINE = "adapt_agent/security/_deadline.py"
 _CLASSIFIER = "adapt_agent/adversarial/classifier.py"
 _JUDGE = "adapt_agent/optimization/judge.py"
+_THREADS = "adapt_agent/_threads.py"
 _NUMBERS = "adapt_agent/optimization/number_reading.py"
 _OBSERVER = "adapt_agent/observability/__init__.py"
 _OTEL = "adapt_agent/observability/otel.py"
@@ -202,6 +203,7 @@ _TESTS_JUDGE_QUOTATIONS = tests("judge_quotations")
 _TESTS_LONG_MARKS = tests("long_mark_runs")
 _TESTS_MODEL_ADDRESSES = tests("model_addresses")
 _TESTS_NUMBERS = tests("number_reading")
+_TESTS_THREADS = tests("threads")
 _TESTS_OPTIMIZER = tests(
     "eval_reporting",
     "evaluation",
@@ -318,7 +320,7 @@ def hook_mutants() -> tuple[Mutant, ...]:
             f"hook-{name}-{direction}",
             f"adapt_agent/integrations/{module}.py",
             call,
-            # A call site gets a call; a function passed to asyncio.to_thread gets a function.
+            # A call site gets a call; a function passed to on_worker_thread gets a function.
             _NO_OP[:-1] + "," if call.endswith(",") else _NO_OP,
             f"the {name} hook screens its {direction}",
             tests=_BINDING_TESTS[module],
@@ -4697,6 +4699,39 @@ MUTANTS: tuple[Mutant, ...] = (
         "a constraint on a metric that failed on every row is refused, not met at 0",
         tests=_TESTS_AGENT_RUNS,
     ),
+    # --------------------------------- a plain function called from async code
+    Mutant(
+        "thread-stop-iteration-hangs",
+        _THREADS,
+        "            return carried(call, *args, **kwargs)\n",
+        "            return call(*args, **kwargs)\n",
+        "a plain tool, approver or model function that raises StopIteration does not hang the run",
+        tests=_TESTS_THREADS,
+    ),
+    Mutant(
+        "thread-cancelled-job-cancels-the-run",
+        _THREADS,
+        "        except CancelledError as exc:\n",
+        "        except ZeroDivisionError as exc:\n",
+        "a cancelled job in a tool's own pool fails the call and does not cancel the run",
+        tests=_TESTS_THREADS,
+    ),
+    Mutant(
+        "thread-around-hook-hangs",
+        "adapt_agent/harness/hooks.py",
+        "context.run(carried, fn, *args)",
+        "context.run(fn, *args)",
+        "nor does a plain around-hook, which has a thread of its own",
+        tests=_TESTS_THREADS,
+    ),
+    Mutant(
+        "thread-classifier-hangs",
+        _DEFENSE,
+        "carried(classifier, input_text)",
+        "classifier(input_text)",
+        "nor does a classifier that has a time limit",
+        tests=_TESTS_THREADS,
+    ),
     # ------------------------------------------- a model that is a web address
     Mutant(
         "model-address-from-tuned-file",
@@ -5208,7 +5243,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-composition-resume-twice-accepted",
         _HARNESS_COMPOSITION,
-        "            resumed.record = await asyncio.to_thread("
+        "            resumed.record = await on_worker_thread("
         "claim, self.checkpoints, resumed.record)\n",
         "            resumed.record = dict(resumed.record)\n",
         "a composition kept in a store is resumed from a paused state once: a second resume "
@@ -5559,7 +5594,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "hook-agent-framework-chat-input",
         "adapt_agent/integrations/agent_framework.py",
-        "threats = await asyncio.to_thread(scan_history, model_gate, screened, seen)",
+        "threats = await on_worker_thread(scan_history, model_gate, screened, seen)",
         "threats = []",
         "the MAF chat middleware screens every model call",
         tests=_TESTS_MAF,
@@ -6804,16 +6839,16 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "reward-tool-loses-world",
         "adapt_agent/harness/tools.py",
-        "asyncio.to_thread(in_world, self.fn, **kwargs)",
-        "asyncio.to_thread(self.fn, **kwargs)",
+        "on_worker_thread(in_world, self.fn, **kwargs)",
+        "on_worker_thread(self.fn, **kwargs)",
         "a tool that outlived its timeout keeps the world it is working in",
         tests=_TESTS_HARNESS_REWARDS,
     ),
     Mutant(
         "reward-grader-loses-world",
         _HARNESS_COLLECTING,
-        "asyncio.to_thread(in_world, reward.grade,",
-        "asyncio.to_thread(reward.grade,",
+        "on_worker_thread(in_world, reward.grade,",
+        "on_worker_thread(reward.grade,",
         "a grader whose collection was cancelled keeps the world it is looking at",
         tests=_TESTS_HARNESS_REWARDS,
     ),

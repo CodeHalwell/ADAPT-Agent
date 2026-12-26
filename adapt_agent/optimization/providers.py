@@ -56,7 +56,6 @@ Examples::
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import functools
 import importlib
@@ -74,6 +73,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.messages import (
     Message,
     ModelResponse,
@@ -706,14 +706,14 @@ class ModelProvider(ABC):
         OpenAI-compatible ones) override this to use it, so thousands of
         concurrent calls do not need thousands of threads.
         """
-        return await asyncio.to_thread(self.complete, prompt, **overrides)
+        return await on_worker_thread(self.complete, prompt, **overrides)
 
     async def _acall_remembering(
         self, fn: Callable[..., Any], kwargs: dict[str, Any], *, token_keys: tuple[str, ...] = ()
     ) -> Any:
         """Async twin of :meth:`_call_remembering` (same recoveries, same memory)."""
         if self.rate_limiter is not None:
-            await asyncio.to_thread(self.rate_limiter.acquire)
+            await on_worker_thread(self.rate_limiter.acquire)
         for _ in range(len(token_keys) + 2):
             try:
                 return await fn(**kwargs)
@@ -784,7 +784,7 @@ class ModelProvider(ABC):
         """
         if not self.supports_tools:
             raise ToolCallingUnsupported(f"{type(self).__name__} has no tool calling (respond)")
-        return await asyncio.to_thread(
+        return await on_worker_thread(
             self.respond, messages, tools=tools, system=system, **settings
         )
 
@@ -1984,7 +1984,7 @@ class OpenAIResponsesProvider(OpenAIProvider):
     ) -> ModelResponse:
         client = self._get_async_client()
         if client is None:
-            return await asyncio.to_thread(
+            return await on_worker_thread(
                 self.respond, messages, tools=tools, system=system, **settings
             )
         acreate = client.responses.create

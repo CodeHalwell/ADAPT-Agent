@@ -41,7 +41,6 @@ web -- arrive in a Google ADK ``Part`` as ``function_response`` (other SDKs:
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import fnmatch
 import inspect
@@ -53,6 +52,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.security._deadline import Deadline, scan_deadline
 
@@ -1589,11 +1589,11 @@ class GovernanceGate:
         self, payload: Any, *, state: Mapping[str, Any] | None = None
     ) -> list[str]:
         """:meth:`review_input` off the event loop."""
-        return await asyncio.to_thread(self.review_input, payload, state=state)
+        return await on_worker_thread(self.review_input, payload, state=state)
 
     async def areview_output(self, payload: Any) -> list[str]:
         """:meth:`review_output` off the event loop."""
-        return await asyncio.to_thread(self.review_output, payload)
+        return await on_worker_thread(self.review_output, payload)
 
     async def acheck_tool_call(
         self,
@@ -1603,7 +1603,7 @@ class GovernanceGate:
         state: Mapping[str, Any] | None = None,
     ) -> ToolDecision:
         """:meth:`check_tool_call` off the event loop."""
-        return await asyncio.to_thread(self.check_tool_call, tool_name, arguments, state=state)
+        return await on_worker_thread(self.check_tool_call, tool_name, arguments, state=state)
 
     async def acheck_tool_result(
         self,
@@ -1613,7 +1613,7 @@ class GovernanceGate:
         state: Mapping[str, Any] | None = None,
     ) -> ToolDecision:
         """:meth:`check_tool_result` off the event loop."""
-        return await asyncio.to_thread(self.check_tool_result, tool_name, result, state=state)
+        return await on_worker_thread(self.check_tool_result, tool_name, result, state=state)
 
     def _decision(self, action: str, tool_name: str, threats: list[str]) -> ToolDecision:
         distinct = tuple(distinct_labels(threats))
