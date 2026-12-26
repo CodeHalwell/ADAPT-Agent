@@ -39,6 +39,7 @@ Usage::
     python scripts/mutation_check.py              # run everything
     python scripts/mutation_check.py --list       # show the mutants
     python scripts/mutation_check.py --only fw-   # ids starting with a prefix
+    python scripts/mutation_check.py --shard 1/2  # every second one; CI runs both halves
     python scripts/mutation_check.py -j 4         # parallel workers
 
 Exit status is non-zero if any mutant survives or is stale, or if the
@@ -7387,10 +7388,25 @@ def check(mutant: Mutant, workdirs: queue.Queue[Path], timeout: float) -> Outcom
         workdirs.put(workdir)
 
 
+def shard_of(text: str) -> tuple[int, int]:
+    """Read ``K/N``, as in ``--shard 1/2``."""
+    number, _, total = text.partition("/")
+    if number.isdecimal() and total.isdecimal() and 1 <= int(number) <= int(total):
+        return int(number), int(total)
+    raise argparse.ArgumentTypeError(f"{text!r} is not K/N with K from 1 to N, such as 1/2")
+
+
 def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--list", action="store_true", help="list mutants and exit")
     parser.add_argument("--only", metavar="PREFIX", help="run only ids starting with PREFIX")
+    parser.add_argument(
+        "--shard",
+        metavar="K/N",
+        type=shard_of,
+        default=(1, 1),
+        help="run the K-th of N equal shares",
+    )
     parser.add_argument(
         "-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1), help="parallel workers"
     )
@@ -7398,6 +7414,17 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
         "--timeout", type=float, default=600.0, help="seconds allowed per suite run"
     )
     return parser.parse_args(argv)
+
+
+def selected_mutants(only: str | None, shard: tuple[int, int]) -> list[Mutant]:
+    """The mutants whose id starts with ``only``, or the K-th of N equal shares of them.
+
+    A share is every N-th mutant, not a block of the list: neighbours are judged by
+    the same test files, so the shares take about as long as one another.
+    """
+    number, total = shard
+    chosen = [m for m in MUTANTS if not only or m.id.startswith(only)]
+    return chosen[number - 1 :: total]
 
 
 def print_mutants(mutants: list[Mutant]) -> None:
@@ -7453,12 +7480,13 @@ def report_outcomes(outcomes: list[Outcome], started: float) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_arguments(argv)
-    selected = [m for m in MUTANTS if not args.only or m.id.startswith(args.only)]
+    selected = selected_mutants(args.only, args.shard)
     if args.list:
         print_mutants(selected)
         return 0
+    number, total = args.shard
     if not selected:
-        print(f"No mutant id starts with {args.only!r}", file=sys.stderr)
+        print(f"No mutant to check: --only {args.only}, shard {number}/{total}", file=sys.stderr)
         return 2
 
     problems = stale_mutants()
@@ -7468,6 +7496,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {problem}", file=sys.stderr)
         return 1
 
+    if total > 1:
+        print(f"Shard {number} of {total}: {len(selected)} mutants", flush=True)
     jobs = max(1, min(args.jobs, len(selected)))
     started = time.perf_counter()
     outcomes = run_mutants(selected, jobs, args.timeout)

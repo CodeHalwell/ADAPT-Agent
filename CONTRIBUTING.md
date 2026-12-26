@@ -76,7 +76,7 @@ breaks the library is noticed without a commit), and as the gate of a release:
 | `audit` | `pip-audit` over the runtime dependencies (what `pip install adapt-agent` pulls in). |
 | `frameworks` | One job per framework extra (`langgraph`, `pydantic-ai`, `crewai`, `openai-agents`, `claude-agent`, `google-adk`, `microsoft-agent-framework`), each `.[dev,<extra>]` at its latest release on Python 3.12, running the whole suite so the `test_real_*` files execute. |
 | `frameworks-floor` | The same, with each framework pinned to the minimum its extra declares. It is blocking: if you change a floor in `pyproject.toml`, this job is what validates it, and a red one means the declared floor is no longer true. |
-| `mutation` | `scripts/mutation_check.py` (below). |
+| `mutation` | `scripts/mutation_check.py` (below), as two jobs that check half of the mutants each. |
 | `held-out` | The base branch's tests against your change (below). |
 | `min-deps` | The suite on Python 3.11 with the core dependencies pinned to the floors `pyproject.toml` declares (`typing-extensions==4.5.0`, `pyyaml==6.0`). |
 | `docs` | `mkdocs build --strict`: a broken link or a page missing from the nav fails. |
@@ -148,8 +148,9 @@ Coverage shows that a line ran under test, not that a test would notice if the
 line were wrong. For the security-critical modules CI therefore also runs:
 
 ```bash
-python scripts/mutation_check.py          # 17 to 30 minutes on a CI runner
-python scripts/mutation_check.py --list   # what it checks
+python scripts/mutation_check.py              # 25 to 40 minutes on a CI runner
+python scripts/mutation_check.py --shard 1/2  # every second mutant; CI runs both halves at once
+python scripts/mutation_check.py --list       # what it checks
 ```
 
 It re-introduces one security bug at a time into a scratch copy of the repo —
