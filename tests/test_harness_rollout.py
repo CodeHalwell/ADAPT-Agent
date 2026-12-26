@@ -42,7 +42,7 @@ from adapt_agent.harness import (
     sequence,
     tool,
 )
-from adapt_agent.harness.policy import text_arguments
+from adapt_agent.harness.policy import Prompt, text_arguments
 from adapt_agent.harness.rollout import RolloutRecorder
 from adapt_agent.harness.testing import RecordedRequest, reply, tool_calls
 from adapt_agent.optimization.providers import ProviderResponseError, TokenUsage
@@ -488,6 +488,37 @@ def test_an_async_sampler_is_waited_for_and_told_the_token_limit() -> None:
         assert (result.output, result.model, result.provider) == ("Hi.", "m", "policy")
     assert limits == [None, 9]
     assert policy.complete("Hello") == "Hi."
+
+
+def test_a_prompt_can_bring_what_reads_its_reply() -> None:
+    """As where a library's parser depends on the prompt."""
+
+    def render(system: Any, messages: Any, tools: Any) -> Prompt:
+        turn = len(messages)
+        return Prompt([1] * turn, lambda sampled, offered: [TextBlock(f"{turn}: {sampled[0]}")])
+
+    policy = SampledPolicy(render, lambda prompt, max_tokens: Sample([7], [-0.1]))
+    first = Agent(model=policy).run("Hello")
+    assert first.output == "1: 7" and first.rollout is not None
+    assert first.rollout.calls[0].tokens.prompt == (1,)
+    assert policy.respond([Message.user("Hello")] * 4).text == "4: 7"
+
+
+def test_a_prompts_own_parser_comes_first() -> None:
+    policy = SampledPolicy(
+        lambda *a: Prompt([1], lambda sampled, tools: [TextBlock("the prompt's")]),
+        lambda *a: Sample([2], [-0.1]),
+        lambda sampled, tools: [TextBlock("the policy's")],
+    )
+    assert policy.complete("Hello") == "the prompt's"
+
+
+def test_a_policy_with_nothing_to_read_replies_with_says_so() -> None:
+    asked: list[Any] = []
+    policy = SampledPolicy(lambda *a: [1], lambda *a: asked.append(a))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="needs `parse`"):
+        policy.complete("Hello")
+    assert not asked  # nothing was paid for
 
 
 def test_text_the_parser_took_for_something_else_is_put_back() -> None:

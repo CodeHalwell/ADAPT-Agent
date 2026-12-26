@@ -213,13 +213,14 @@ import asyncio
 import logging
 
 from tinker_cookbook.rl import train
+from tml_renderers.renderers import Qwen35
 
 from adapt_agent.harness.tinker import AgentTasks, Training
 
-MODEL, RENDERER = "Qwen/Qwen3.5-4B", "qwen3_5_preserve_thinking"
+MODEL, RENDERER = "Qwen/Qwen3.5-4B", Qwen35(strip_thinking_from_history=False)
 
 setup = Training(build_agent, tasks, reward=reward, world=shop, runs=8, test=held_out)
-dataset = AgentTasks(setup=setup, model_name=MODEL, renderer_name=RENDERER, batch_size=16)
+dataset = AgentTasks(setup=setup, model_name=MODEL, renderer=RENDERER, batch_size=16)
 print(dataset.estimate(steps=36, max_tokens=1024))  # plays a few real runs, then gives a price
 
 logging.getLogger("tinker_cookbook.rl.train").setLevel(logging.WARNING)
@@ -239,14 +240,22 @@ asyncio.run(train.main(config))  # this is what costs money
   and prices the whole of training, without the `test` tasks. It also shows how
   the untrained model does. If it never solves a task, there is nothing for it to
   learn from yet.
-- **Choose a renderer that keeps the model's reasoning** in the history. One that
-  drops it writes the history differently for every call, so each call is trained
-  on by itself, at about twice the price.
-- **A control token in a text gets a space.** Where a user, a tool or a tool's
-  description spells out `<|im_end|>`, the model reads `< |im_end|>`, so that no text
-  can end its turn and write another. An agent that edits such text, a chat template
-  say, will copy the space. The `role_colon` renderers mark a turn with a plain word
-  (`User:`), which nothing can keep out of a text.
+- **Choose the renderer made for the model.** It turns messages into the model's
+  tokens and back, and comes from
+  [`tml-renderers`](https://pypi.org/project/tml-renderers/), which the extra installs.
+  `tml_renderers.get_default_renderer(MODEL)` gives a model's usual one.
+- **Keep the model's reasoning if a run holds more than one question.** By default,
+  Qwen3.5's renderer drops earlier reasoning once the user says something more, as
+  the model's own chat template does. The history is then written differently, so what
+  follows is trained on as a sequence of its own, which costs more. With
+  `strip_thinking_from_history=False`, as above, the whole run stays one sequence.
+  Tool calls do not split a run with either.
+- **What the model wrote goes back as it was sampled,** token for token, even if its
+  spacing was odd or a tool call could not be read. If the gate or a hook changed the
+  message, the changed one goes back instead.
+- **A text cannot write a turn.** Where a web page spells out `<|im_end|>`, the model
+  reads those characters, and not the token that ends a turn. `Inkling2RoleColon` is the
+  exception: it marks a turn with a plain word (`User:`), which any text can hold.
 - **`remove_constant_reward_groups=True`** drops a task whose runs all scored the
   same. It costs money and teaches nothing, but the cookbook keeps it by default.
 - **Everything the model reads and writes goes to Tinker,** what the gate withheld

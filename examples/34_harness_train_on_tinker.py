@@ -39,8 +39,6 @@ from adapt_agent.harness.testing import tool_calls
 from adapt_agent.optimization import GoldenDataset
 
 MODEL = "Qwen/Qwen3.5-4B"
-#: Keeps the model's reasoning in the history, so each run is trained on as one sequence.
-RENDERER = "qwen3_5_preserve_thinking"
 MAX_TOKENS = 1024
 BATCH_SIZE = 16
 EPOCHS = 3
@@ -185,11 +183,19 @@ def test_the_reward(tasks: GoldenDataset) -> None:
 # -- the parts that need Tinker
 
 
+def renderer() -> Any:
+    """What turns messages into Qwen3.5's tokens and back. It keeps the model's
+    reasoning in the history, so each run is trained on as one sequence."""
+    from tml_renderers.renderers import Qwen35
+
+    return Qwen35(strip_thinking_from_history=False)
+
+
 def training_data(tasks: GoldenDataset, held_out: GoldenDataset) -> Any:
     from adapt_agent.harness.tinker import AgentTasks, Training
 
     setup = Training(build_agent, tasks, reward=REWARD, world=shop, runs=8, test=held_out)
-    return AgentTasks(setup=setup, model_name=MODEL, renderer_name=RENDERER, batch_size=BATCH_SIZE)
+    return AgentTasks(setup=setup, model_name=MODEL, renderer=renderer(), batch_size=BATCH_SIZE)
 
 
 def training_config(dataset: Any, log_path: str) -> Any:
@@ -219,8 +225,8 @@ def train_model(dataset: Any, log_path: str) -> None:
 def was_it_worth_it(weights: str, held_out: GoldenDataset) -> None:
     from adapt_agent.harness.tinker import hosted_policy
 
-    before = hosted_policy(MODEL, RENDERER, max_tokens=MAX_TOKENS)
-    after = hosted_policy(MODEL, RENDERER, weights=weights, max_tokens=MAX_TOKENS)
+    before = hosted_policy(MODEL, renderer(), max_tokens=MAX_TOKENS)
+    after = hosted_policy(MODEL, renderer(), weights=weights, max_tokens=MAX_TOKENS)
     result = compare(
         build_agent(after),
         {"the original": build_agent(before)},  # add a tuned prompt here, if you have one
