@@ -13,8 +13,8 @@ earlier line is unsupported.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.12.x  | :white_check_mark: |
-| < 0.12  | :x:                |
+| 0.13.x  | :white_check_mark: |
+| < 0.13  | :x:                |
 
 The row above names the current line (the minor of `adapt_agent.__version__`);
 it moves forward with each new minor release, and a test fails if it is left
