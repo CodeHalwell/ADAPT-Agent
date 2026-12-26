@@ -23,6 +23,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   three times its budget. All of them are now counted: expect a higher `judge_cost_usd`
   for the same work, and a search with a budget to stop sooner.
 
+### Security
+
+- **An API key could be printed in full.** A key read from a file often ends in a line
+  break. No request can carry one, and the error that says so quotes the key. With
+  Mistral, Cohere or Hugging Face as the judge, `adapt evaluate` printed it, logged it
+  and wrote it into the JSON and JUnit reports. White space around a key is now
+  dropped, for every provider, so such a key works. If a request is refused because of
+  its header for any other reason, the error says so without quoting it. That also
+  covers clients of your own, in a judge, a metric or the agent under test. If a report
+  or a log of yours holds a key, replace the key.
+
 ## [0.13.0] - 2026-12-27
 
 **Upgrading from 0.12.0:** if you do not use the `tinker` extra, there is nothing to

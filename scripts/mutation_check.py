@@ -77,6 +77,7 @@ _TEXT = "adapt_agent/security/_text.py"
 _DEADLINE = "adapt_agent/security/_deadline.py"
 _CLASSIFIER = "adapt_agent/adversarial/classifier.py"
 _JUDGE = "adapt_agent/optimization/judge.py"
+_CREDENTIALS = "adapt_agent/optimization/_credentials.py"
 _THREADS = "adapt_agent/_threads.py"
 _NUMBERS = "adapt_agent/optimization/number_reading.py"
 _OBSERVER = "adapt_agent/observability/__init__.py"
@@ -204,6 +205,7 @@ _TESTS_LONG_MARKS = tests("long_mark_runs")
 _TESTS_JUDGE_COST = tests("judge_reliability_and_cost")
 _TESTS_MODEL_ADDRESSES = tests("model_addresses")
 _TESTS_NUMBERS = tests("number_reading")
+_TESTS_PROVIDER_KEYS = tests("provider_keys")
 _TESTS_THREADS = tests("threads")
 _TESTS_OPTIMIZER = tests(
     "eval_reporting",
@@ -4732,6 +4734,79 @@ MUTANTS: tuple[Mutant, ...] = (
         "classifier(input_text)",
         "nor does a classifier that has a time limit",
         tests=_TESTS_THREADS,
+    ),
+    # ----------------------------------------- an API key in an error message
+    Mutant(
+        "key-with-a-line-break",
+        _CREDENTIALS,
+        "            key = key.strip()\n",
+        "            pass\n",
+        "a key read from a file that ends in a line break works",
+        tests=_TESTS_PROVIDER_KEYS,
+    ),
+    Mutant(
+        "key-shown-by-provider",
+        _PROVIDERS,
+        "rate_limited(hides_keys(fn))",
+        "rate_limited(fn)",
+        "an error that quotes the header with the key never leaves a provider",
+        tests=_TESTS_PROVIDER_KEYS,
+    ),
+    Mutant(
+        "key-shown-by-async-provider",
+        _PROVIDERS,
+        "                setattr(cls, method, hides_keys(fn))\n",
+        "                pass\n",
+        "nor when it is called from async code",
+        tests=_TESTS_PROVIDER_KEYS,
+    ),
+    Mutant(
+        "key-shown-by-the-cause",
+        _CREDENTIALS,
+        "for link in exception_chain(exc)",
+        "for link in [exc]",
+        "nor in a traceback, where the SDK's error names its cause",
+        tests=_TESTS_PROVIDER_KEYS,
+    ),
+    Mutant(
+        "key-shown-by-judge-function",
+        _JUDGE,
+        "    @hides_keys\n    def _invoke(",
+        "    def _invoke(",
+        "a judge given as a function does not log the header of its own client",
+        tests=_TESTS_PROVIDER_KEYS,
+    ),
+    Mutant(
+        "key-refused-row-by-row",
+        _JUDGE,
+        ' or getattr(exc, "adapt_fatal", False) is True',
+        "",
+        "a judge whose key cannot be sent stops the evaluation at once",
+        tests=_TESTS_PROVIDER_KEYS,
+    ),
+    Mutant(
+        "key-shown-by-agent",
+        "adapt_agent/optimization/evaluation.py",
+        "    @hides_keys\n    def _call_agent(",
+        "    def _call_agent(",
+        "a report does not hold the key of the agent's own client",
+        tests=_TESTS_PROVIDER_KEYS,
+    ),
+    Mutant(
+        "key-shown-by-async-agent",
+        "adapt_agent/optimization/evaluation.py",
+        "    @hides_keys\n    async def _acall_agent(",
+        "    async def _acall_agent(",
+        "nor does that of an async evaluation",
+        tests=_TESTS_PROVIDER_KEYS,
+    ),
+    Mutant(
+        "key-shown-by-metric",
+        "adapt_agent/optimization/evaluation.py",
+        "    @staticmethod\n    @hides_keys\n    def _call_metric(",
+        "    @staticmethod\n    def _call_metric(",
+        "nor does it hold the key of a metric's",
+        tests=_TESTS_PROVIDER_KEYS,
     ),
     # ----------------------------------------------- what a judge's calls cost
     Mutant(

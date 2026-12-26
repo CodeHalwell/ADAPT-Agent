@@ -85,6 +85,7 @@ from adapt_agent.core.messages import (
     ToolUseBlock,
     parse_arguments,
 )
+from adapt_agent.optimization._credentials import hides_keys, read_key
 from adapt_agent.optimization.parameters import holds_address
 from adapt_agent.optimization.pricing import usage_cost
 
@@ -612,7 +613,11 @@ class ModelProvider(ABC):
         for method in ("complete", "complete_json", "respond"):
             fn = cls.__dict__.get(method)
             if callable(fn) and not getattr(fn, "_adapt_rate_limited", False):
-                setattr(cls, method, rate_limited(fn))
+                setattr(cls, method, rate_limited(hides_keys(fn)))
+        for method in ("acomplete", "arespond"):
+            fn = cls.__dict__.get(method)
+            if callable(fn):
+                setattr(cls, method, hides_keys(fn))
 
     #: Highest temperature the API accepts; a requested one is clamped into ``[0, this]``.
     max_temperature: float = 2.0
@@ -1209,7 +1214,7 @@ class AnthropicProvider(ModelProvider):
         **kw: Any,
     ):
         super().__init__(model, **kw)
-        self._api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
+        self._api_key = read_key(api_key, "ANTHROPIC_API_KEY")
         self._sdk_max_retries = sdk_max_retries
         self._client_injected = client is not None
         self._async_client = async_client
@@ -1522,7 +1527,7 @@ class OpenAIProvider(ModelProvider):
         **kw: Any,
     ):
         super().__init__(model, **kw)
-        self._api_key = api_key or os.environ.get(self.api_key_env)
+        self._api_key = read_key(api_key, self.api_key_env)
         self._base_url = base_url or self.default_base_url
         self._sdk_max_retries = sdk_max_retries
         self._client_injected = client is not None
@@ -2203,9 +2208,7 @@ class GeminiProvider(ModelProvider):
     ):
         kw.setdefault("temperature", None)
         super().__init__(model, **kw)
-        self._api_key = (
-            api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-        )
+        self._api_key = read_key(api_key, "GEMINI_API_KEY", "GOOGLE_API_KEY")
         self._client = client
         self._legacy = False
 
@@ -2535,7 +2538,7 @@ class MistralProvider(ModelProvider):
         **kw: Any,
     ):
         super().__init__(model, **kw)
-        self._api_key = api_key or os.environ.get("MISTRAL_API_KEY")
+        self._api_key = read_key(api_key, "MISTRAL_API_KEY")
         self._client = client
 
     def _get_client(self) -> Any:
@@ -2733,7 +2736,7 @@ class CohereProvider(ModelProvider):
     ):
         self._sdk_max_retries = kw.pop("sdk_max_retries", 0)
         super().__init__(model, **kw)
-        self._api_key = api_key or os.environ.get("COHERE_API_KEY")
+        self._api_key = read_key(api_key, "COHERE_API_KEY", "CO_API_KEY")
         self._client = client
         self._client_injected = client is not None
         self._async_client = async_client
@@ -3415,9 +3418,7 @@ class HuggingFaceProvider(ModelProvider):
         super().__init__(require_model(self.name, model, hint), **kw)
         #: The model this provider was built with: the only one that may be an address.
         self._built_with = self.model
-        self._api_key = (
-            api_key or os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACEHUB_API_TOKEN")
-        )
+        self._api_key = read_key(api_key, "HF_TOKEN", "HUGGINGFACEHUB_API_TOKEN")
         self._client = client
         self._client_injected = client is not None
         self._async_client = async_client

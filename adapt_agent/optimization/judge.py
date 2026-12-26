@@ -60,6 +60,7 @@ from dataclasses import dataclass, field
 from types import MethodType
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from adapt_agent.optimization._credentials import hides_keys
 from adapt_agent.optimization.retry import (
     DEFAULT_RETRY_POLICY,
     RetryPolicy,
@@ -1078,14 +1079,15 @@ class LLMJudge:
         """Log and stamp an auth, permission or configuration error; whether it was one.
 
         Configuration errors are matched on the exact type (a provider error
-        subclassing one keeps the ordinary handling). Retrying them only repeats
-        the bug, and scoring them ``on_error`` hides it behind a
+        subclassing one keeps the ordinary handling), or are stamped fatal
+        already, as the one for a key that cannot be sent is. Retrying them only
+        repeats the bug, and scoring them ``on_error`` hides it behind a
         plausible-looking number.
         """
         name = type(exc).__name__
         if any(tag in name for tag in ("Authentication", "Permission", "InvalidAPIKey")):
             logger.error("Judge completion failed with auth/permission error: %s", exc)
-        elif type(exc) in _CONFIGURATION_ERRORS:
+        elif type(exc) in _CONFIGURATION_ERRORS or getattr(exc, "adapt_fatal", False) is True:
             logger.error(
                 "Judge completion failed with a configuration/programming error "
                 "(%s); this judge cannot grade anything as configured: %s",
@@ -1162,6 +1164,7 @@ class LLMJudge:
         logger.warning("Judge completion failed, returning None: %s", exc)
         return False
 
+    @hides_keys
     def _invoke(self, prompt: str, system: str | None, schema: dict[str, Any] | None = None) -> Any:
         """Invoke ``self.complete``, passing ``system`` only if it is accepted.
 
