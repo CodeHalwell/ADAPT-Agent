@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-27
+
+**Upgrading from 0.12.0:** if you do not use the `tinker` extra, there is nothing to
+change. If you do, install it again (`pip install -U "adapt-agent[tinker]"`) and pass
+renderers as shown below.
+
 ### Changed
 
 - **The `tinker` extra moves to cookbook 0.9 (experimental, breaking).** It now installs
@@ -20,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   AgentTasks(setup=setup, model_name=MODEL, renderer=renderer)  # was renderer_name=
   hosted_policy(MODEL, renderer, weights="tinker://...")
   ```
+
+  `cookbook_policy` takes one of these too, in place of the cookbook's.
 
   - **Prompts that list tools change a little.** Qwen3.5's now match the model's own chat
     template, which wraps each tool in `{"type": "function", "function": ...}`. The old
@@ -4052,7 +4060,8 @@ package that actually installs and is usable end to end.
   optimization, adversarial defense, evaluation, observability, patches, and the
   `adapt-agent` CLI (`info` command).
 
-[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.9.0...v0.10.0
