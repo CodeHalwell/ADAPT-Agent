@@ -27,10 +27,12 @@ import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from adapt_agent.optimization.evaluation import EvaluationReport, ExampleResult
+from adapt_agent.optimization.significance import min_rows_for_significance, sign_flip_p_value
 
 #: Version of the results-document layout written by :func:`results_document`.
 RESULTS_SCHEMA_VERSION = 1
@@ -340,6 +342,10 @@ class RunComparison:
     ``fail_on_missing`` set, baseline rows absent from the current run count
     as a regression: deleting the rows an agent fails is otherwise the
     cheapest way to raise its score.
+
+    With ``alpha`` set, a metric regresses only if it also dropped by more
+    than chance explains (see :attr:`p_values`), and a single row never does:
+    ``regressed_rows`` then only lists them.
     """
 
     metrics: dict[str, dict[str, float]] = field(default_factory=dict)
@@ -355,16 +361,52 @@ class RunComparison:
     #: Metrics the baseline scored and the current run does not.
     missing_metrics: list[str] = field(default_factory=list)
     truncated_runs: list[str] = field(default_factory=list, init=False)
+    #: The share of unchanged agents the gate may fail, when it is to allow for chance.
+    alpha: float | None = None
+    #: Each metric's differences, current minus baseline, on the rows both runs scored.
+    deltas: dict[str, list[float]] = field(default_factory=dict, repr=False)
+
+    @cached_property
+    def p_values(self) -> dict[str, float]:
+        """For each metric, how often an unchanged agent would do at least this
+        badly: a paired test over the rows both runs scored (see
+        :mod:`~adapt_agent.optimization.significance`)."""
+        return {
+            metric: sign_flip_p_value([-delta for delta in deltas])
+            for metric, deltas in sorted(self.deltas.items())
+        }
+
+    @property
+    def undecided(self) -> list[str]:
+        """With ``alpha`` set, the metrics with too few rows for a drop to show by itself."""
+        if self.alpha is None:
+            return []
+        needed = min_rows_for_significance(self.alpha / max(1, len(self.deltas)))
+        return sorted(metric for metric, rows in self.deltas.items() if len(rows) < needed)
+
+    @property
+    def cannot_fail(self) -> bool:
+        """With ``alpha`` set, whether no metric has the rows for a drop to show."""
+        return self.alpha is not None and self.undecided == sorted(self.deltas)
 
     @property
     def regressed_metrics(self) -> list[str]:
-        """Metrics whose aggregate dropped by more than ``tolerance``."""
+        """Metrics whose aggregate dropped by more than ``tolerance``; with
+        ``alpha`` set, those whose rows did, and by more than chance explains."""
         slack = max(self.tolerance, FLOAT_NOISE)
-        return sorted(m for m, d in self.metrics.items() if d["delta"] < -slack)
+        if self.alpha is None:
+            return sorted(m for m, d in self.metrics.items() if d["delta"] < -slack)
+        means = {m: sum(self.deltas[m]) / len(self.deltas[m]) for m in self.deltas}
+        return sorted(m for m in beyond_chance(self.p_values, self.alpha) if means[m] < -slack)
+
+    @property
+    def is_worse(self) -> bool:
+        """A metric regressed or, unless ``alpha`` is set, a single row did."""
+        return bool(self.regressed_metrics or (self.alpha is None and self.regressed_rows))
 
     @property
     def has_regression(self) -> bool:
-        """A metric's aggregate dropped, or a row's score did.
+        """A metric's aggregate dropped, or a row's score did (see :attr:`is_worse`).
 
         Also true when ``fail_on_missing`` is set and baseline rows -- or a
         whole metric the baseline scored -- are absent from the current run,
@@ -374,10 +416,10 @@ class RunComparison:
             self.missing_rows or self.missing_metrics or self.truncated_runs
         ):
             return True
-        return bool(self.regressed_metrics or self.regressed_rows)
+        return self.is_worse
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "metrics": {k: dict(v) for k, v in self.metrics.items()},
             "regressed_metrics": self.regressed_metrics,
             "regressed_rows": list(self.regressed_rows),
@@ -393,6 +435,24 @@ class RunComparison:
             "fail_on_missing": self.fail_on_missing,
             "has_regression": self.has_regression,
         }
+        if self.alpha is not None:
+            out.update(alpha=self.alpha, p_values=self.p_values, undecided=self.undecided)
+        return out
+
+
+def beyond_chance(p_values: Mapping[str, float], alpha: float) -> list[str]:
+    """The metrics whose p-value counts at ``alpha`` when several are tested at once.
+
+    Holm's method: the smallest is held to ``alpha`` over the number of
+    metrics, the next to ``alpha`` over one fewer, and so on until one fails.
+    With nothing changed, the chance of naming any metric is at most ``alpha``.
+    """
+    named: list[str] = []
+    for metric in sorted(p_values, key=lambda each: p_values[each]):
+        if p_values[metric] > alpha / (len(p_values) - len(named)):
+            break
+        named.append(metric)
+    return named
 
 
 def as_document(run: EvaluationReport | Mapping[str, Any]) -> Mapping[str, Any]:
@@ -410,6 +470,7 @@ def compare_runs(
     tolerance: float = 0.0,
     row_tolerance: float | None = None,
     fail_on_missing: bool = False,
+    alpha: float | None = None,
 ) -> RunComparison:
     """Compare ``current`` with ``baseline``: aggregate deltas and moved rows.
 
@@ -423,32 +484,53 @@ def compare_runs(
 
     Args:
         tolerance: How far a metric's aggregate may drop before it counts as a
-            regression. The default ``0.0`` is right for deterministic metrics;
-            an LLM-judged metric moves between identical runs, so give it the
-            run-to-run spread you measured (``0.02``-``0.05`` is typical) or
-            every run "regresses".
+            regression. The default ``0.0`` suits an agent that always answers
+            the same, scored by deterministic metrics. For any other, set ``alpha``.
         row_tolerance: The same for a single row's score. Defaults to
-            ``tolerance``; set it higher than ``tolerance`` for judged metrics,
-            where one row is far noisier than the mean.
+            ``tolerance``, so a pass/fail row that flips is a regression
+            whatever the ``tolerance``.
         fail_on_missing: Treat baseline rows, and whole metrics the baseline
             scored, that are absent from the current run as a regression (they
             are always reported in ``missing_rows`` / ``missing_metrics`` and
             ``warnings``). This also fails when either run stored fewer records
             than it evaluated, so a full comparison is impossible.
+        alpha: For an agent, or a judge, whose answers vary: count a drop only
+            if it is more than chance explains. An unchanged agent passes some
+            rows it failed last time and fails others, so nearly every run has a
+            row that dropped. A paired test over the rows asks whether the drops
+            outweigh the gains, and fails an unchanged agent in at most this
+            share of comparisons (``0.05`` is usual), however many metrics there
+            are. ``tolerance`` still applies to the mean over the rows, and
+            single rows are listed but never fail the gate. It takes a few dozen
+            rows to notice even a large drop: see ``undecided``.
     """
-    for label, value in (("tolerance", tolerance), ("row_tolerance", row_tolerance)):
+    check_gate(tolerance, row_tolerance, alpha)
+    row_tol = tolerance if row_tolerance is None else row_tolerance
+    cur, base = as_document(current), as_document(baseline)
+    out = RunComparison(
+        tolerance=tolerance, row_tolerance=row_tol, fail_on_missing=fail_on_missing, alpha=alpha
+    )
+    compare_summaries(out, cur, base)
+    compare_records(out, cur["rows"], base["rows"])
+    if out.undecided:
+        out.warnings.append(
+            f"too few rows to tell a drop in {out.undecided} from chance at alpha={alpha:g}"
+        )
+    return out
+
+
+def check_gate(tolerance: float, row_tolerance: float | None, alpha: float | None) -> None:
+    """Refuse a tolerance below 0 or an ``alpha`` that is not between 0 and 1."""
+    options = {"tolerance": tolerance, "row_tolerance": row_tolerance, "alpha": alpha}
+    for label, value in options.items():
         if value is None:
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{label} must be a number, got {value!r}")
+        if label == "alpha" and not 0 < value < 1:
+            raise ValueError(f"alpha must be between 0 and 1, got {value!r}")
         if not (math.isfinite(value) and value >= 0):
             raise ValueError(f"{label} must be finite and >= 0, got {value!r}")
-    row_tol = tolerance if row_tolerance is None else row_tolerance
-    cur, base = as_document(current), as_document(baseline)
-    out = RunComparison(tolerance=tolerance, row_tolerance=row_tol, fail_on_missing=fail_on_missing)
-    compare_summaries(out, cur, base)
-    compare_records(out, cur["rows"], base["rows"])
-    return out
 
 
 def compare_summaries(out: RunComparison, cur: Mapping[str, Any], base: Mapping[str, Any]) -> None:
@@ -535,6 +617,7 @@ def compare_row(
         if metric in skip:
             continue
         b, c = float(b_row["scores"][metric]), float(c_row["scores"][metric])
+        out.deltas.setdefault(metric, []).append(c - b)
         entry = {"key": key, "metric": metric, "baseline": b, "current": c}
         if c < b - row_slack:
             out.regressed_rows.append(entry)

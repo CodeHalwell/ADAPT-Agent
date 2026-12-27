@@ -322,7 +322,7 @@ are ignored.
 adapt evaluate "myapp.agents:build()" --data evals/golden.jsonl \
     --metric checks --extract-output --concurrency 8 \
     --fail-under 0.9 --fail-on-error --fail-on-incomplete \
-    --baseline evals/baseline.json --fail-on-regression \
+    --baseline evals/baseline.json --fail-on-regression --regression-alpha 0.05 \
     --output eval-results.json --junit eval-junit.xml
 ```
 

@@ -929,7 +929,7 @@ computed over a subset `PARTIAL` next to the number.
 | `3` | `--fail-under` missed |
 | `4` | `--fail-on-error`: a row errored (agent raised, or a metric failed) -- **and always** when every row errored, or a metric failed on every row |
 | `5` | `--fail-on-incomplete`: rows were dropped as transient -- **and always** when every row was |
-| `6` | `--fail-on-regression`: worse than `--baseline`; or `--fail-on-missing`: baseline rows or metrics are gone |
+| `6` | `--fail-on-regression`: worse than `--baseline`, or too few rows for `--regression-alpha` to tell; or `--fail-on-missing`: baseline rows or metrics are gone |
 
 When several gates fail the most severe code wins (4, then 5, 3, 6), and every
 failure is printed.
@@ -942,7 +942,7 @@ failure is printed.
       --metric checks --extract-output --concurrency 8 \
       --fail-under 0.9 --fail-under tool_sequence=1.0 \
       --fail-on-error --fail-on-incomplete \
-      --baseline evals/baseline.json --fail-on-regression \
+      --baseline evals/baseline.json --fail-on-regression --regression-alpha 0.05 \
       --output eval-results.json --junit eval-junit.xml
 - uses: actions/upload-artifact@v4
   if: always()
@@ -957,12 +957,46 @@ failure is printed.
 * `--concurrency N` runs N rows at once in a thread pool (the harness's
   `evaluate(concurrency=)`); results are identical, in row order.
 
+### When the answers vary
+
+Run an agent that calls a model twice, changing nothing, and some rows go from
+right to wrong while others go from wrong to right. By default
+`--fail-on-regression` fails on any row that dropped, which suits only an agent
+that always answers the same. `--regression-tolerance` is no help with pass/fail
+rows, since a row that flips drops by a whole point.
+
+`--regression-alpha 0.05` asks whether the drops outweigh the gains by more than
+chance explains, with the same [paired test](optimization.md#what-improved-means)
+the optimisers use. An unchanged agent fails in at most 5% of comparisons,
+however many metrics there are. Rows that moved are listed, but no single row
+fails the gate. How often each gate fails, in simulation, for an agent that
+passes nine rows in ten:
+
+| Rows | Unchanged, default | Unchanged, `0.05` | 10 points worse, `0.05` | 20 points worse, `0.05` |
+| --- | --- | --- | --- | --- |
+| 30 | 89% | 1% | 16% | 54% |
+| 50 | 97% | 2% | 33% | 79% |
+| 100 | over 99% | 3% | 61% | 98% |
+| 300 | 100% | 3% | 98% | 100% |
+
+So a few dozen rows only show a large drop. Keep `--fail-under` as well: it does
+not depend on the baseline. Below five rows (six or seven with several metrics)
+no drop is large enough for the test, so the gate exits `6` and says there are too
+few rows, rather than pass whatever happens.
+
+* **Take the baseline from one ordinary run**, not the best of several. The 5% is
+  an average over baselines, and a run that happened to go well can fail an
+  unchanged agent one time in four. If that keeps happening, record a new one.
+* **Replace the baseline when you accept a change**, not after every run that
+  passes. Several small drops, each within chance of the last run, would
+  otherwise add up unseen.
+
 ## Exporting results and comparing runs
 
 ```bash
 adapt evaluate ... --output results.json     # full per-row results
 adapt evaluate ... --junit junit.xml         # one testcase per row x metric
-adapt evaluate ... --baseline results.json --fail-on-regression --regression-tolerance 0.02
+adapt evaluate ... --baseline results.json --fail-on-regression --regression-alpha 0.05
 ```
 
 The same functions are importable:
@@ -972,16 +1006,20 @@ from adapt_agent.evaluation import compare_runs, load_results, to_json, to_junit
 
 to_json(report, "results.json")                   # summary + completeness + every row
 to_junit(report, "junit.xml", thresholds={"exact_match": 1.0, "judge": 0.6})
-diff = compare_runs(report, load_results("baseline.json"), tolerance=0.02)
+diff = compare_runs(report, load_results("baseline.json"), alpha=0.05)
 diff.metrics            # {"exact_match": {"baseline": 0.92, "current": 0.88, "delta": -0.04}}
 diff.regressed_rows     # [{"key": "id:w7", "metric": "exact_match", "baseline": 1.0, "current": 0.0}]
+diff.p_values           # {"exact_match": 0.3125}: chance explains a drop like this one
 diff.has_regression, diff.warnings
 ```
 
 `tolerance` is how far a metric's aggregate may drop; `row_tolerance`
-(defaults to `tolerance`) is the same for a single row. The default `0.0` suits
-deterministic metrics. A judged metric moves between identical runs, so
-measure that spread and pass it, or every run will "regress". Differences
+(defaults to `tolerance`) is the same for a single row. Left out, any drop is a
+regression, which suits an agent that always answers the same, scored by
+deterministic metrics. For any other, pass `alpha`
+([when the answers vary](#when-the-answers-vary)): a metric then regresses only if
+its rows dropped by more than chance explains, and by more than `tolerance` on
+average over the rows both runs scored. Differences
 below `1e-9` are float noise and never count. Baseline rows that are absent
 from the current run are listed in `diff.missing_rows` and warned about, and
 `compare_runs(..., fail_on_missing=True)` makes them a regression: deleting

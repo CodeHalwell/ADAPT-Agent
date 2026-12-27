@@ -42,6 +42,7 @@
           "--metric",
           "--output",
           "--primary",
+          "--regression-alpha",
           "--regression-tolerance",
           "--row-regression-tolerance",
           "--runner"
@@ -673,7 +674,9 @@
           "row_tolerance",
           "duplicate_rows",
           "fail_on_missing",
-          "missing_metrics"
+          "missing_metrics",
+          "alpha",
+          "deltas"
         ]
       },
       "ToolCall": {
@@ -730,7 +733,8 @@
           "baseline",
           "tolerance",
           "row_tolerance",
-          "fail_on_missing"
+          "fail_on_missing",
+          "alpha"
         ]
       },
       "contains": {
@@ -1615,7 +1619,9 @@
           "row_tolerance",
           "duplicate_rows",
           "fail_on_missing",
-          "missing_metrics"
+          "missing_metrics",
+          "alpha",
+          "deltas"
         ]
       },
       "RunPausedError": {
@@ -1786,7 +1792,8 @@
           "baseline",
           "tolerance",
           "row_tolerance",
-          "fail_on_missing"
+          "fail_on_missing",
+          "alpha"
         ]
       },
       "contains": {

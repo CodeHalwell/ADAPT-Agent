@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A regression gate for agents whose answers vary.** `adapt evaluate
+  --fail-on-regression` fails if any row dropped, and an agent that calls a model drops
+  a row or two in nearly every run, changed or not. With `--regression-alpha 0.05` it
+  fails only if a metric dropped by more than chance explains, by a paired test over the
+  rows: at most 5% of unchanged runs. In Python this is `compare_runs(..., alpha=0.05)`.
+  What the gate does without the option has not changed, but its message now says when
+  chance could explain the failure. The guide shows how many rows it takes to catch a
+  drop, and the examples of a CI gate now use the option.
+
 ### Fixed
 
+- A tolerance below 0 is refused before `adapt evaluate` runs the agent, not after.
 - **A payment could be made twice.** If `max_seconds` ran out while a harness agent's tool
   was at work, the model was told that the call "was not run", and the next turn of a
   session could make it again. The model is now told that the call did not finish and may

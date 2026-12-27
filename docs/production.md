@@ -177,10 +177,11 @@ you have checked it against people.
 - [ ] Deterministic checks carry what they can (`exact_match`, `contains`,
       `field_match`, the trajectory metrics). They are free, repeatable and
       cannot drift ([built-in checks](evals.md#built-in-checks)).
-- [ ] A judged metric's run-to-run spread is measured (run the same evaluation
-      three times) and used as `--regression-tolerance` and
-      `--row-regression-tolerance` when gating CI; with the default of zero
-      every run "regresses" ([gating CI](evals.md#gating-ci)).
+- [ ] A regression gate in CI allows for answers, and grades, that vary: with
+      `--regression-alpha 0.05` an unchanged agent fails it in at most 5% of runs.
+      By default any row that drops fails it, which for an agent that calls a
+      model is nearly every run ([when the answers
+      vary](evals.md#when-the-answers-vary)).
 - [ ] The judge's provider SDK is installed through its extra
       (`adapt-agent[anthropic]`, `[openai]`, `[gemini]`), and the key is in the
       provider's environment variable, never in a config file.
@@ -212,8 +213,8 @@ you have checked it against people.
 - [ ] `--fail-on-error` and `--fail-on-incomplete` are set, so a score over a
       subset of the data cannot pass as a score over all of it.
 - [ ] A committed baseline is compared with `--baseline ... --fail-on-regression
-      --fail-on-missing`. The last flag catches a dataset that lost the rows
-      the agent fails.
+      --regression-alpha 0.05 --fail-on-missing`. The last flag catches a dataset
+      that lost the rows the agent fails.
 - [ ] Scripts read the exit code, not the text
       ([exit codes](cli.md#adapt-agent-evaluate)).
 

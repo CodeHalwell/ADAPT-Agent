@@ -116,7 +116,8 @@ adapt evaluate myapp.agents:agent --data golden.jsonl --metric exact_match
 
 # Gate CI on it
 adapt evaluate "myapp.agents:build()" --data golden.jsonl --metric checks \
-    --fail-under 0.9 --fail-on-error --baseline baseline.json --fail-on-regression \
+    --fail-under 0.9 --fail-on-error \
+    --baseline baseline.json --fail-on-regression --regression-alpha 0.05 \
     --output results.json --junit results.xml
 
 # Optimise, and keep the result

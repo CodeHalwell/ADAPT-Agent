@@ -227,6 +227,108 @@ def test_output_junit_and_baseline_regression(env, capsys):
 def test_fail_on_regression_requires_baseline(env, capsys):
     module, data, _ = env
     assert evaluate(module, "perfect", data, "--fail-on-regression") == cli.EXIT_COULD_NOT_RUN
+    assert evaluate(module, "perfect", data, "--regression-alpha", "0.05") == (
+        cli.EXIT_COULD_NOT_RUN
+    )
+    assert "--regression-alpha needs --baseline" in capsys.readouterr().out
+
+
+#: An agent that is right on most rows, and not on the same ones each time it is asked.
+_VARIES = """
+WRONG = {"first": {1, 8, 13, 21, 30}, "again": {4, 8, 17, 21, 26}, "worse": set(range(3, 18))}
+
+
+def make(name):
+    return lambda q: "wrong" if int(q[1:]) in WRONG[name] else "a" + q[1:]
+
+
+first, again, worse = make("first"), make("again"), make("worse")
+"""
+
+
+@pytest.fixture()
+def varies(tmp_path, monkeypatch, capsys):
+    """How ``adapt evaluate --fail-on-regression`` ends for each of that agent's
+    later runs, against its first: its exit code and what it printed."""
+    (tmp_path / "varies.py").write_text(_VARIES, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "varies", raising=False)
+    rows = [{"id": f"r{i}", "input": f"q{i}", "expected": f"a{i}"} for i in range(40)]
+    data, baseline = tmp_path / "rows.jsonl", tmp_path / "baseline.json"
+    data.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    assert evaluate("varies", "first", str(data), "--output", str(baseline)) == cli.EXIT_OK
+
+    def gate(name, *options, data=str(data)):
+        capsys.readouterr()
+        args = ["--baseline", str(baseline), "--fail-on-regression", *options]
+        return evaluate("varies", name, data, *args), capsys.readouterr().out
+
+    return gate
+
+
+def test_an_agent_whose_answers_vary_can_be_gated_on_more_than_chance(varies):
+    """Unchanged, it passes three rows it had failed and fails three it had passed."""
+    code, out = varies("again")
+    assert code == cli.EXIT_REGRESSION and "3 row score(s) dropped" in out
+    assert "chance alone can explain this: gate with --regression-alpha 0.05" in out
+
+    code, out = varies("again", "--regression-alpha", "0.05")
+    assert code == cli.EXIT_OK and "gates: all passed" in out
+    assert "exact_match: 0.8750 -> 0.8750 (+0.0000, p=0.6562)" in out
+    assert "rows regressed: 3, improved: 3" in out  # still listed
+
+    code, out = varies("worse", "--regression-alpha", "0.05")
+    assert code == cli.EXIT_REGRESSION
+    assert "by more than chance: exact_match (p=0.0106) (--fail-on-regression)" in out
+    code, out = varies("worse")
+    assert code == cli.EXIT_REGRESSION and "chance" not in out
+
+
+def test_a_p_value_is_never_printed_as_nothing():
+    assert [cli.p_text(p) for p in (1.0, 0.04996, 0.0001, 0.00009, 2**-40)] == [
+        "p=1.0000",
+        "p=0.0500",
+        "p=0.0001",
+        "p<0.0001",
+        "p<0.0001",
+    ]
+
+
+def test_the_paired_gate_in_json(varies):
+    code, out = varies("worse", "--regression-alpha", "0.05", "--json")
+    payload = json.loads(out)
+    assert code == cli.EXIT_REGRESSION == payload["gates"]["exit_code"]
+    compared = payload["baseline"]
+    assert (compared["alpha"], compared["undecided"]) == (0.05, [])
+    assert compared["p_values"] == {"exact_match": pytest.approx(0.0106, abs=1e-4)}
+    assert compared["has_regression"] and compared["regressed_metrics"] == ["exact_match"]
+    assert "p_values" not in json.loads(varies("again", "--json")[1])["baseline"]
+
+
+def test_a_paired_gate_that_could_never_fail_is_a_failure(varies, tmp_path):
+    """On four rows even four drops would not be more than chance explains."""
+    few = tmp_path / "few.jsonl"
+    rows = [{"id": f"r{i}", "input": f"q{i}", "expected": f"a{i}"} for i in range(2, 6)]
+    few.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    code, out = varies("first", "--regression-alpha", "0.05", data=str(few))
+    assert code == cli.EXIT_REGRESSION and "too few rows to tell a regression from chance" in out
+    assert varies("first", data=str(few))[0] == cli.EXIT_OK
+    code, out = varies("worse", data=str(few))
+    assert code == cli.EXIT_REGRESSION and "--regression-alpha" not in out  # it would not help
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "said"),
+    [
+        ("--regression-alpha", "0", "alpha must be between 0 and 1"),
+        ("--regression-alpha", "5", "alpha must be between 0 and 1"),
+        ("--regression-alpha", "nan", "alpha must be between 0 and 1"),
+        ("--regression-tolerance", "-1", "tolerance must be finite and >= 0"),
+    ],
+)
+def test_a_gate_option_out_of_range_is_refused_before_anything_runs(varies, option, value, said):
+    code, out = varies("no_such_agent", f"{option}={value}")
+    assert code == cli.EXIT_COULD_NOT_RUN and said in out
 
 
 def test_concurrency_and_trajectory_metrics_from_the_cli(env, tmp_path, capsys):
