@@ -222,16 +222,17 @@ start. See the [security model](security.md) and
 **The gate sees the defaults too.** An argument the model left out is given its
 default before the gate looks, and a person is asked about the same arguments,
 so a rule on `tool['arguments']['amount']` is checked against what the tool will
-use. This covers the fields of a dataclass or a Pydantic model, and the earlier
-calls in `state`. The history, the trajectory and a stream keep the call as the
-model made it.
+use. This covers the fields of a dataclass or a Pydantic model, by the names the
+tool's schema gives them, and the earlier calls in `state`. What the model did
+write is shown as it wrote it. The history, the trajectory and a stream keep the
+call as the model made it.
 
 Three kinds of default are not shown: one that looks like a secret, by its name
-(`api_key`, `token`, `password`) or its form; a field declared with `repr=False`;
-and an object that JSON has no form for. No such list is complete, so take a key
-from the run's [dependencies](#dependencies-and-the-run-context) and not from a
-default. For a tool on someone else's server, an MCP server's say, the gate sees
-what is sent.
+(`api_key`, `token`, `password`) or its form; a field declared with `repr=False`,
+or in Pydantic with `exclude=True`; and an object that JSON has no form for. No
+such list is complete, so take a key from the run's
+[dependencies](#dependencies-and-the-run-context) and not from a default. For a
+tool on someone else's server, an MCP server's say, the gate sees what is sent.
 
 **Policy rules see the run.** `check_tool_call` receives the run state as
 `state`: `agent_id`, `turn`, `messages`, `tool_calls` and `tool_call_count`,
@@ -1734,9 +1735,11 @@ What resuming does:
   blocked, and the person's decision stands in for the approver only where the
   gate still asks (its verdict has `approved=True`). A denied call is answered
   as not approved, as a refused call is (`approved=False`).
-- An approved call runs with the arguments the person was shown. If your code
-  has changed a default in the meantime, the old one is used; if the tool has
-  gained an argument, the call is not run, as nobody approved it.
+- An approved call runs with the arguments the person was shown. A default that
+  is made afresh for each call, such as an id, or that your code has changed in
+  the meantime, is the one they saw. If the tool cannot be given it, because its
+  type would convert it once more for instance, or if the tool has gained an
+  argument, the call is not run, and the model is told why.
 - It is the same run: the run id, turns, tool calls, spend, taint and state
   (`RunContext.state`, which policy rules read as `session_state`) carry on,
   and the result covers all of it. `max_turns`, `max_tool_calls` and the

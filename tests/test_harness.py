@@ -11,11 +11,14 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import datetime
 import enum
 import itertools
 import json
 import time
-from typing import Annotated, Any, Literal, Optional, TypedDict
+from collections import deque
+from types import SimpleNamespace
+from typing import Annotated, Any, ClassVar, Literal, Optional, TypedDict
 
 import pytest
 
@@ -828,6 +831,302 @@ def test_a_pydantic_models_own_fields_are_kept_back_too(written: Any, has_client
     assert shown_to_approver(tool(enter), written) == {"login": {**seen, **empty}}
 
 
+def noted(**said: Any) -> SimpleNamespace:
+    """What Pydantic notes of a field, as far as the harness looks at it."""
+    return SimpleNamespace(**{"repr": True, "exclude": None, "validation_alias": None, **said})
+
+
+class StandIn:
+    """Stands in for a Pydantic model, as far as the harness looks at one. A
+    subclass has its ``defaults``, and in ``notes`` what it says of a field."""
+
+    defaults: dict[str, Any] = {}
+    notes: dict[str, dict[str, Any]] = {}
+    model_fields: dict[str, Any] = {}
+
+    def __init_subclass__(cls) -> None:
+        cls.model_fields = {name: noted(**cls.notes.get(name, {})) for name in cls.defaults}
+
+    def __init__(self, **values: Any):
+        self.__dict__.update({**self.defaults, **values})
+        self.model_fields_set = set(values)
+        self.model_extra = {name: values[name] for name in values if name not in self.defaults}
+
+    @classmethod
+    def model_json_schema(cls) -> dict[str, Any]:
+        return {"type": "object"}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(**value)
+
+    def model_dump(self, include: Any = None, **options: Any) -> Any:
+        held = {name: getattr(self, name) for name in include or self.defaults}
+        return json.loads(json.dumps(held, default=lambda item: item.model_dump(**options)))
+
+
+class Server(StandIn):
+    several = [SimpleNamespace(path=["place", 0]), SimpleNamespace(path=["area"]), "region"]
+    defaults = {
+        "env": "production",
+        "zone": "north",
+        "api_key": "0123456789",
+        "out": "kept back",
+        "card": "4111 1234",
+    }
+    notes = {
+        "env": {"validation_alias": "environment"},
+        "zone": {"validation_alias": SimpleNamespace(choices=several)},
+        "api_key": {"validation_alias": "ak"},
+        "out": {"exclude": True},
+    }
+
+    def model_dump(self, include: Any = None, **options: Any) -> Any:
+        dumped = super().model_dump(include, **options)
+        return {**dumped, **({"card": "**** 1234"} if "card" in dumped else {})}
+
+
+class ServerWithClient(Server):
+    """With an object in it that JSON has no form for, it has no form as a whole."""
+
+    defaults = {**Server.defaults, "client": object()}
+
+
+def handles(hint: Any, default: Any = None) -> Tool:
+    """A tool whose one argument is a ``hint``, left out by default if ``default`` is given."""
+
+    def handle(order: Any = default) -> str:
+        """Handle an order."""
+        return "done"
+
+    if default is None:
+        handle = lambda order: "done"  # noqa: E731
+    handle.__annotations__ = {"order": hint, "return": str}
+    return tool(name="handle", description="Handle an order.")(handle)
+
+
+@pytest.mark.parametrize("model", [Server, ServerWithClient])
+@pytest.mark.parametrize("written", [{}, {"order": {}}, {"order": {"environment": None}}])
+def test_a_models_defaults_have_the_names_its_schema_gives_them(model: Any, written: Any) -> None:
+    """A rule is written with the names the model is told. Under another one,
+    the default is not there to be checked."""
+    seen = {"environment": "production", "area": "north", "card": "**** 1234"}
+    assert shown_to_approver(handles(model, model()), written) == {"order": seen}
+
+
+def test_a_value_a_model_was_given_beyond_its_fields_is_shown() -> None:
+    assert shown_to_approver(handles(Server, Server(more=1)), {})["order"]["more"] == 1
+
+
+@dataclasses.dataclass(frozen=True)
+class Row:
+    sku: str
+    quantity: int = 100
+
+
+class RowModel(StandIn):
+    defaults = {"sku": "", "quantity": 100, "size": {"wide": 1}}
+
+
+class SortsItsRows(StandIn):
+    defaults = {"rows": []}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        rows = [RowModel(**row) for row in value["rows"]]
+        return cls(rows=sorted(rows, key=lambda row: (row.sku, row.quantity)))
+
+
+def rows_of(hint: Any, written: list[Any]) -> Any:
+    """What an approver sees of ``written``, the rows of one order."""
+    nested = isinstance(hint, type) and hasattr(hint, "model_validate")
+    order = {"rows": written} if nested else written
+    seen = shown_to_approver(handles(hint), {"order": order})["order"]
+    return seen["rows"] if nested else seen
+
+
+def test_an_item_that_has_moved_is_shown_its_own_defaults() -> None:
+    """Shown by its place, "b" had the quantity of "a", 1, where the tool got 100."""
+    written = [{"sku": "b"}, {"sku": "a", "quantity": 1}, {"sku": "a"}]
+    seen = [{"size": {"wide": 1}, "quantity": 100, **row} for row in written]
+    assert rows_of(SortsItsRows, written) == seen
+
+
+def test_the_items_of_a_set_are_shown_with_their_defaults() -> None:
+    written = [row for sku in "abcdefgh" for row in ({"sku": sku}, {"sku": sku, "quantity": 1})]
+    assert rows_of(set[Row], written) == [{"quantity": 100, **row} for row in written]
+    assert (
+        rows_of(set[Row], [{"sku": "a"}, {"sku": "a", "quantity": 100}])
+        == [{"sku": "a", "quantity": 100}] * 2
+    )
+
+
+def test_an_item_that_cannot_be_found_is_shown_as_the_model_wrote_it() -> None:
+    class DropsRows(SortsItsRows):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            return cls(rows=super().model_validate(value).rows[1:])
+
+    written = [{"sku": "b"}, {"sku": "a", "quantity": 1}, "a note"]
+    assert rows_of(DropsRows, written[:2])[1] == {"sku": "a", "quantity": 1}
+    assert rows_of(set, written[:0]) == [] and rows_of(list, written) == written
+
+
+def test_a_name_that_is_not_text_is_shown_as_json_has_it() -> None:
+    class Colour(enum.Enum):
+        RED = "red"
+
+    assert shown_to_approver(handles(dict, {Colour.RED: 1, 2: 3}), {}) == {
+        "order": {"red": 1, "2": 3}
+    }
+
+
+@pytest.mark.parametrize("order", [{0, 8}, {8, 0}])
+def test_a_set_is_shown_in_one_order(order: Any) -> None:
+    """Its own order is not the same after a restart, and it has to look the same then."""
+    assert shown_to_approver(handles(set[int], order), {}) == {"order": [0, 8]}
+
+
+ALIASES = [
+    {"alias": "environment"},
+    {"validation_alias": "environment"},
+    {"serialization_alias": "environment"},
+    {"validation_alias": "environment", "serialization_alias": "other"},
+    {"validation_alias": ("place", "environment")},
+    {},
+]
+
+
+@pytest.mark.parametrize("names", ALIASES)
+def test_a_pydantic_models_defaults_have_its_schemas_names_too(names: dict[str, Any]) -> None:
+    pydantic = pytest.importorskip("pydantic")
+    if isinstance(names.get("validation_alias"), tuple):
+        path, name = names["validation_alias"]
+        several = pydantic.AliasChoices(pydantic.AliasPath(path, 0), name)
+        names = {"validation_alias": several}
+    inner = pydantic.create_model("Inner", env=(str, pydantic.Field("production", **names)))
+    outer = pydantic.create_model("Outer", inner=(inner, pydantic.Field(default_factory=inner)))
+    made = handles(outer)
+    ((name, _),) = made.input_schema["$defs"]["Inner"]["properties"].items()
+    for written in ({}, {"inner": {}}):
+        seen = shown_to_approver(made, {"order": written})
+        assert seen == {"order": {"inner": {name: "production"}}}
+
+
+def test_what_a_pydantic_model_does_to_its_values_does_not_mislead() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Part(pydantic.BaseModel, frozen=True):  # type: ignore[misc,name-defined]
+        sku: str
+        quantity: int = 100
+
+    class Parts(pydantic.RootModel[list[Part]]):  # type: ignore[misc,name-defined]
+        pass
+
+    class Order(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        rows: list[Part] = []
+        bag: set[Part] = set()
+        root: Parts = Parts([Part(sku="r")])
+        out: str = pydantic.Field("kept back", exclude=True)
+        card: str = "4111 1234"
+        nonce: bytes = pydantic.Field(default_factory=lambda: b"\xff\xfe")
+
+        @pydantic.field_validator("rows")
+        @classmethod
+        def once_and_in_order(cls, rows: list[Part]) -> list[Part]:
+            return sorted(dict.fromkeys(rows), key=lambda row: row.sku)
+
+        @pydantic.field_serializer("card")
+        def mask(self, card: str) -> str:
+            return "**** " + card[-4:]
+
+        @pydantic.computed_field  # type: ignore[prop-decorator]
+        @property
+        def total(self) -> int:
+            return sum(row.quantity for row in self.rows)
+
+    written = [{"sku": "b"}, {"sku": "a", "quantity": 1}, {"sku": "b"}, {"sku": "a"}]
+    seen = shown_to_approver(
+        handles(Order), {"order": {"rows": written, "bag": written[:2], "root": [{"sku": "z"}]}}
+    )
+    full = [{"quantity": 100, **row} for row in written]
+    root = [{"sku": "z", "quantity": 100}]
+    # Nothing that is kept back, that is not in the schema or that is not text.
+    assert seen == {"order": {"rows": full, "bag": full[:2], "root": root, "card": "**** 1234"}}
+
+
+@dataclasses.dataclass
+class Listing:
+    """Stands in for a dataclass of Pydantic's, which has notes on its fields too."""
+
+    __pydantic_fields__: ClassVar[dict[str, Any]] = {
+        "sku": noted(validation_alias="SKU"),
+        "margin": noted(exclude=True),
+        "made": noted(),
+    }
+    sku: str = "a"
+    margin: int = 7
+    made: int = dataclasses.field(default=1, init=False)
+
+
+class Shop(StandIn):
+    defaults = {"listing": Listing()}
+
+    def model_dump(self, include: Any = None, **options: Any) -> Any:
+        return {"listing": {"sku": "a", "made": 1}}
+
+
+def test_a_dataclass_of_pydantics_is_shown_by_the_names_of_its_schema() -> None:
+    """The harness writes its schema, but Pydantic does where it is part of a model."""
+    alone = handles(Listing)
+    assert set(alone.input_schema["properties"]["order"]["properties"]) == {"sku", "margin"}
+    assert shown_to_approver(alone, {"order": {}}) == {"order": {"sku": "a"}}
+    assert shown_to_approver(handles(Shop), {"order": {}}) == {"order": {"listing": {"SKU": "a"}}}
+
+
+def test_a_real_dataclass_of_pydantics_is_shown_in_the_same_way() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    @pydantic.dataclasses.dataclass
+    class Item:
+        sku: str = pydantic.Field("a", validation_alias="SKU")
+        margin: int = pydantic.Field(7, exclude=True)
+        pin: str = pydantic.Field("1234", repr=False)
+        quantity: int = 100
+
+    class Order(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        item: Item = pydantic.Field(default_factory=Item)
+
+    left_out = {"quantity": 100}
+    assert shown_to_approver(handles(Item), {"order": {}}) == {"order": {"sku": "a", **left_out}}
+    for written, sku in (({}, "a"), ({"item": {}}, "a"), ({"item": {"SKU": "mine"}}, "mine")):
+        seen = {"order": {"item": {"SKU": sku, **left_out}}}
+        assert shown_to_approver(handles(Order), {"order": written}) == seen
+
+
+def test_a_pydantic_models_collections_keep_its_names_and_its_secrets() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Colour(enum.Enum):
+        RED = "red"
+
+    class Part(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        sku: str = pydantic.Field("a", validation_alias="SKU")
+        pin: str = pydantic.Field("1234", repr=False)
+
+    class Order(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        by: dict[Colour, Part] = {Colour.RED: Part()}
+        queue: deque[Part] = pydantic.Field(default_factory=lambda: deque([Part()]))
+        on: dict[datetime.datetime, int] = {datetime.datetime(2026, 1, 1): 1}
+
+    part, on = {"SKU": "a"}, {"2026-01-01T00:00:00": 1}
+    left_out = {"by": {"red": part}, "queue": [part], "on": on}
+    assert shown_to_approver(handles(Order), {"order": {}}) == {"order": left_out}
+    written = {"by": {"red": {"pin": "mine"}}, "queue": [{}], "on": {"2026-02-02T00:00:00": 2}}
+    seen = {**written, "by": {"red": {**part, "pin": "mine"}}, "queue": [part]}
+    assert shown_to_approver(handles(Order), {"order": written}) == {"order": seen}
+
+
 def test_a_null_the_default_stands_in_for_is_shown_as_the_default() -> None:
     @tool(strict=True)
     def pay(order_id: str, amount: float = 100.0, note: str | None = "none given") -> str:
@@ -853,7 +1152,11 @@ def test_a_default_that_may_be_a_secret_or_is_only_an_object_is_not_shown() -> N
         clients: list = [object()],  # noqa: B006, B008
         logins: list = ["me", "sk-0123456789abcdef"],  # noqa: B006
         word: str = "**********",
+        credentials: dict = {"user": "me", "word": "hunter2"},  # noqa: B006
+        nonce: Any = b"\xff\xfe",
+        wifi_password: int = 12345678,
         page_token: str = "",
+        needs_token: bool = True,
         max_tokens: int = 5,
         pattern: str = "*",
     ) -> str:
@@ -864,6 +1167,7 @@ def test_a_default_that_may_be_a_secret_or_is_only_an_object_is_not_shown() -> N
         "url": "x",
         "headers": {"Accept": "json"},
         "page_token": "",
+        "needs_token": True,
         "max_tokens": 5,
         "pattern": "*",
     }

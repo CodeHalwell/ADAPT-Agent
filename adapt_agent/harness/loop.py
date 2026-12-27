@@ -3510,16 +3510,18 @@ class _Run:
         with and the run's state now: a call the gate now blocks stays
         blocked, and the decision stands in for the approver only where the
         gate still asks (``approved=True``). Then it runs as any call does, as
-        the person saw it (see :func:`as_shown`); a deferred tool's call waits
-        for its result instead.
+        the person saw it (see :meth:`Tool.prepare_as_seen
+        <adapt_agent.harness.tools.Tool.prepare_as_seen>`); a deferred tool's
+        call waits for its result instead.
         """
         call = waiting.call
         if not self._decided[call.id]:
             asked = self._record_unapproved(waiting)
             return self._refuse(call, not_approved(call, asked), asked.threats)
-        seen, kwargs, problems = as_shown(waiting, tool)
+        kwargs, problems = tool.prepare_as_seen(call.arguments, waiting.shown)
         if kwargs is None:
             return self._invalid(call, problems)
+        seen = dataclasses.replace(call, arguments=tool.with_defaults(call.arguments, kwargs))
         self._saw(call, seen.arguments)
         self._approvals[id(call)] = call
         state = self._state(self.turns, self.messages, held)
@@ -3763,27 +3765,6 @@ def not_approved(call: ToolUseBlock, decision: ToolDecision) -> str:
     """Why ``call``, which the gate asked a person to approve, was refused."""
     found = ", ".join(decision.threats) or "approval required"
     return f"Tool call {call.name!r} was not approved: {found}."
-
-
-def as_shown(waiting: Waiting, tool: Tool) -> tuple[ToolUseBlock, dict[str, Any] | None, list[str]]:
-    """What a call that a person approved is to run with: the call as the gate
-    is to see it, and what :meth:`Tool.prepare
-    <adapt_agent.harness.tools.Tool.prepare>` says.
-
-    Its defaults are filled in as they were for the person. Where that would
-    give other values, since the code has changed or a default is made afresh
-    for each call, it is given those the person saw. If they are no longer all
-    it would run with, it does not run.
-    """
-    call = waiting.call
-    for arguments in (call.arguments, waiting.arguments):
-        kwargs, problems = tool.prepare(arguments)
-        if kwargs is None:
-            return call, None, problems
-        seen = dataclasses.replace(call, arguments=tool.with_defaults(arguments, kwargs))
-        if waiting.shown is None or to_jsonable(seen.arguments) == waiting.shown:
-            return seen, kwargs, []
-    return call, None, ["the tool has changed since the call was approved"]
 
 
 def checked(decided: Any) -> ToolUseBlock:

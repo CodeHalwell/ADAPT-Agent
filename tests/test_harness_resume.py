@@ -6,15 +6,19 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import datetime
+import decimal
 import importlib.util
 import itertools
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
 import textwrap
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +47,7 @@ from adapt_agent.harness import (
 from adapt_agent.harness.result import RUN_STOP_REASONS
 from adapt_agent.harness.resume import CHECKPOINT_FORMAT, CHECKPOINT_VERSION, checkpoint_key
 from adapt_agent.harness.testing import ScriptedProvider, call_tool, reply, tool_calls
+from adapt_agent.harness.tools import to_jsonable
 from adapt_agent.observability import AgentObserver
 from adapt_agent.security.taint_tracker import TaintLevel
 
@@ -551,7 +556,7 @@ def test_an_approved_call_runs_as_the_person_was_shown_it(then: Any, ran: Any) -
     (call,) = done.trajectory.tool_calls
     assert call.arguments == {"order_id": "7"}  # the record is the model's own call
     if ran is None:
-        assert "was not run. the tool has changed since the call was approved" in str(call.result)
+        assert "no longer be given the values that were approved" in str(call.result)
     else:
         assert call.result == ran
 
@@ -591,6 +596,159 @@ def test_a_default_made_afresh_for_each_call_is_the_one_the_person_saw() -> None
     # The record and the stream have the model's own call, and nothing of it is hidden.
     assert done.trajectory.tool_calls[0].arguments == written
     assert done.messages[1].tool_calls[0].arguments == written
+
+
+def approved(hint: Any, *defaults: Any) -> tuple[Any, list[Any], str]:
+    """What a person saw of a payment that the model left to its defaults, what
+    the tool was given once they had said yes, and the answer to the call.
+
+    The payment is ``{}``, or left out if there are ``defaults``: the one of the
+    process that paused, and the one of the process that resumed."""
+    given: list[Any] = []
+
+    def process(script: list[Any], *default: Any) -> Agent:
+        def send(payment: Any) -> str:
+            """Send a payment."""
+            given.append(payment)
+            return "sent"
+
+        send.__annotations__["payment"], send.__defaults__ = hint, default or None
+        return Agent(
+            model=ScriptedProvider(script),
+            tools=[send],
+            approve=DEFER,
+            gate=gate(require_approval=["send"]),
+        )
+
+    before, after = defaults or ((), ())
+    turn = tool_calls(call_tool("send", {} if defaults else {"payment": {}}, id="a"))
+    paused = process([turn], *([before] if defaults else [])).run("Pay")
+    then = process([reply("ok")], *([after] if defaults else []))
+    done = then.resume(shown_and_kept(paused), decisions={"a": True})
+    seen = paused.pending[0].arguments["payment"]
+    return seen, given, str(done.trajectory.tool_calls[0].result)
+
+
+def made_afresh() -> Any:
+    return dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
+
+
+@dataclasses.dataclass
+class Fee:
+    id: str = made_afresh()
+    amount: float = 100.0
+
+    def __post_init__(self) -> None:
+        self.amount += 5
+
+
+@dataclasses.dataclass
+class Unlimited:
+    id: str = made_afresh()
+    note: str = None  # type: ignore[assignment]
+    limit: float = math.inf
+
+
+@dataclasses.dataclass
+class Customer:
+    name: str
+    id: str = made_afresh()
+    note: str = None  # type: ignore[assignment]
+
+
+@dataclasses.dataclass
+class Visit:
+    customer: Customer = dataclasses.field(default_factory=lambda: Customer("a guest"))
+
+
+@dataclasses.dataclass
+class Several:
+    parts: list[Unlimited] = dataclasses.field(
+        default_factory=lambda: [Unlimited(), Unlimited(note="the second")]
+    )
+
+
+@pytest.mark.parametrize("hint", [Fee, Unlimited, Visit, Several])
+def test_an_approved_payment_is_the_one_the_person_saw(hint: Any) -> None:
+    """Only its id is another by now. Given its other defaults as well, a fee
+    was added twice, and one that JSON or its own type has no room for was refused."""
+    seen, (payment,), _ = approved(hint)
+    assert seen == to_jsonable(payment)
+
+
+def test_an_approved_payment_is_not_made_if_it_would_be_another() -> None:
+    """A person saw 2, and the tool was given 4: what they saw, doubled again."""
+    made = itertools.count(1)
+
+    @dataclasses.dataclass
+    class Doubled:
+        amount: int = dataclasses.field(default_factory=lambda: next(made))
+
+        def __post_init__(self) -> None:
+            self.amount *= 2
+
+    seen, given, answer = approved(Doubled)
+    assert seen == {"amount": 2} and given == []
+    assert "was not run" in answer and "the values that were approved" in answer
+
+
+@dataclasses.dataclass
+class Options:
+    id: str = made_afresh()
+    limit: float = 5.0
+    dry_run: bool = dataclasses.field(default=False, repr=False)
+
+
+@pytest.mark.parametrize("limit", [5.0, 6.0, math.inf])  # JSON has no infinity to give
+def test_an_approved_payment_is_not_made_without_what_the_person_was_not_shown(
+    limit: float,
+) -> None:
+    """The class does not know that this one is a dry run, and nobody was told."""
+    after = Options(limit=limit, dry_run=True)
+    seen, given, answer = approved(Options, Options(dry_run=True), after)
+    assert list(seen) == ["id", "limit"] and given == [] and "was not run" in answer
+
+
+def test_an_approved_payment_may_have_something_private_that_its_class_knows() -> None:
+    seen, (options,), _ = approved(Options, Options(limit=7.0), Options(limit=8.0))
+    assert seen == {"id": options.id, "limit": 7.0} and options.limit == 7.0
+    assert options.dry_run is False
+
+
+def test_an_approved_value_is_not_given_as_its_text() -> None:
+    @dataclasses.dataclass
+    class Dated:
+        when: Any = dataclasses.field(default_factory=lambda: next(days))
+
+    days = iter([datetime.date(2026, 1, 1), datetime.date(2026, 1, 2)])
+    seen, given, answer = approved(Dated)
+    assert seen == {"when": "2026-01-01"} and given == [] and "was not run" in answer
+
+
+def test_a_pydantic_payment_is_the_one_the_person_saw_too() -> None:
+    pydantic = pytest.importorskip("pydantic")
+    now = datetime.datetime.now
+
+    class Payment(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        reference: uuid.UUID = pydantic.Field(default_factory=uuid.uuid4, validation_alias="ref")
+        when: datetime.datetime = pydantic.Field(default_factory=now)
+        price: decimal.Decimal = pydantic.Field(
+            default_factory=lambda: decimal.Decimal(uuid.uuid4().int % 10**6) / 100
+        )
+        tags: set[str] = {"a", "b", "c"}
+        pence: int = 10_000
+        checked: int = pydantic.Field(default=0, gt=0)
+
+        @pydantic.field_validator("pence")
+        @classmethod
+        def from_pounds(cls, pounds: int) -> int:
+            return pounds * 100
+
+    seen, (payment,), _ = approved(Payment)
+    assert payment.pence == seen["pence"] == 10_000  # and not a million
+    given = {**payment.model_dump(mode="json"), "tags": ["a", "b", "c"]}
+    given["ref"] = given.pop("reference")
+    assert seen == given
 
 
 def test_a_checkpoint_from_before_defaults_were_shown_still_resumes() -> None:
