@@ -5060,8 +5060,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "defaults-new-since-approval",
         _HARNESS_LOOP,
-        '    return call, call, None, ["the tool has changed since the call was approved"]\n',
-        "    return call, seen, kwargs, []\n",
+        '    return call, None, ["the tool has changed since the call was approved"]\n',
+        "    return seen, kwargs, []\n",
         "an approved call does not run with an argument the person was never shown",
         tests=_TESTS_HARNESS_RESUME,
     ),

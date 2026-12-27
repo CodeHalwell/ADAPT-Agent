@@ -535,23 +535,21 @@ def shown_and_kept(paused: RunResult) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    ("then", "ran", "recorded"),
+    ("then", "ran"),
     [
-        (pay, ("7", 100.0), {"order_id": "7"}),
-        (pay_more, ("7", 100.0), {"order_id": "7", "amount": 100.0}),  # what was approved
-        (pay_and_gift, None, {"order_id": "7", "amount": 100.0}),  # nobody approved a car
+        (pay, ("7", 100.0)),
+        (pay_more, ("7", 100.0)),  # what was approved
+        (pay_and_gift, None),  # nobody approved a car
     ],
 )
-def test_an_approved_call_runs_as_the_person_was_shown_it(
-    then: Any, ran: Any, recorded: dict[str, Any]
-) -> None:
+def test_an_approved_call_runs_as_the_person_was_shown_it(then: Any, ran: Any) -> None:
     paused, agent = paused_payment(pay, then)
     (pending,) = paused.pending
     assert pending.arguments == {"order_id": "7", "amount": 100.0}
 
     done = agent.resume(shown_and_kept(paused), decisions={"a": True})
     (call,) = done.trajectory.tool_calls
-    assert call.arguments == recorded
+    assert call.arguments == {"order_id": "7"}  # the record is the model's own call
     if ran is None:
         assert "was not run. the tool has changed since the call was approved" in str(call.result)
     else:
@@ -571,17 +569,28 @@ def test_a_default_made_afresh_for_each_call_is_the_one_the_person_saw() -> None
         return payment.reference
 
     refer.__annotations__["payment"] = Payment
-    turn = tool_calls(call_tool("refer", {"order_id": "7", "payment": {"order_id": "7"}}, id="a"))
+    written = {"order_id": "7", "payment": {"order_id": "7"}}
+    turn = tool_calls(call_tool("refer", written, id="a"))
     agent = Agent(
         model=ScriptedProvider([turn, reply("ok")]),
         tools=[refer],
         approve=DEFER,
         gate=gate(require_approval=["refer"]),
+        checkpoints=MemoryStore(),
     )
     paused = agent.run("Pay for order 7")
     shown = paused.pending[0].arguments["payment"]["reference"]
-    done = agent.resume(shown_and_kept(paused), decisions={"a": True})
+
+    async def resumed() -> RunResult:
+        stream = agent.astream_resume(shown_and_kept(paused), decisions={"a": True})
+        *_, last = [event async for event in stream]
+        return last.result  # type: ignore[no-any-return,union-attr]
+
+    done = asyncio.run(resumed())
     assert done.trajectory.tool_calls[0].result == shown
+    # The record and the stream have the model's own call, and nothing of it is hidden.
+    assert done.trajectory.tool_calls[0].arguments == written
+    assert done.messages[1].tool_calls[0].arguments == written
 
 
 def test_a_checkpoint_from_before_defaults_were_shown_still_resumes() -> None:
