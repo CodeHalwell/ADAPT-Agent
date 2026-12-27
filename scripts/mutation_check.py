@@ -84,6 +84,7 @@ _OBSERVER = "adapt_agent/observability/__init__.py"
 _OTEL = "adapt_agent/observability/otel.py"
 _PATCHES = "adapt_agent/patches/__init__.py"
 _HARNESS_LOOP = "adapt_agent/harness/loop.py"
+_HARNESS_RESUME = "adapt_agent/harness/resume.py"
 _HARNESS_COMPOSITION = "adapt_agent/harness/composition.py"
 _HARNESS_SOURCES = "adapt_agent/harness/sources.py"
 _HARNESS_DOTFETCH = "adapt_agent/harness/dotfetch.py"
@@ -102,6 +103,7 @@ _PARAMETERS = "adapt_agent/optimization/parameters.py"
 _TRAINING_CONFIG = "adapt_agent/optimization/config.py"
 _EXTRACTORS = "adapt_agent/optimization/extractors.py"
 _TRAJECTORY = "adapt_agent/optimization/trajectory.py"
+_REPORTING = "adapt_agent/optimization/reporting.py"
 _GOVERNED = "adapt_agent/adapters/_governed.py"
 
 #: Stands in for a forgotten gate call: accepts anything, finds no threats, raises nothing.
@@ -216,6 +218,17 @@ _TESTS_OPTIMIZER = tests(
     "optimize_judge",
     "optimize_introspect_claude_agent",
     "optimize_runners",
+)
+
+
+# Two evaluation runs compared, and the CI gate on the comparison.
+_TESTS_REGRESSION_GATE = tests(
+    "eval_reporting",
+    "cli_gating",
+    "cli_review_fixes",
+    "audit_llm_plumbing",
+    "fix_llm_plumbing",
+    "scoring_replay_fixes",
 )
 
 
@@ -2051,7 +2064,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-approver-ignored",
         _HARNESS_LOOP,
-        "approved = asks and await self._approved(decision, call)",
+        "approved = asks and await self._approved(decision, seen)",
         "approved = asks",
         "a call that needs approval runs only when the approver says yes",
         tests=_TESTS_HARNESS,
@@ -4873,6 +4886,265 @@ MUTANTS: tuple[Mutant, ...] = (
         "",
         "a run that raises logs the taint it had reached, as a finished run's record does",
         tests=_TESTS_HARNESS_MEET,
+    ),
+    # ------------------------------------- a tool's defaults, shown to the gate and a person
+    Mutant(
+        "defaults-not-shown",
+        _HARNESS_TOOLS,
+        "        return dict(filled(arguments, {**own, **kwargs}, schema))\n",
+        "        return dict(arguments)\n",
+        "what a call leaves out is shown with the default the tool will use",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "defaults-in-a-model-not-shown",
+        _HARNESS_TOOLS,
+        "    made = fields_of(made)\n",
+        "",
+        "the defaults inside a dataclass or a Pydantic model are shown too",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "defaults-in-a-list-not-shown",
+        _HARNESS_TOOLS,
+        "    if isinstance(written, list) and isinstance(made, (list, tuple))",
+        "    if False and isinstance(made, (list, tuple))",
+        "the defaults of each model in a list are shown",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "defaults-behind-a-null",
+        _HARNESS_TOOLS,
+        " if written.get(key) is None}\n",
+        " if key not in written}\n",
+        "a null the default stands in for is shown as the default",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "defaults-of-a-schema-not-shown",
+        _HARNESS_TOOLS,
+        "in {**stated, **made}.items()",
+        "in made.items()",
+        "a default only the schema gives is shown",
+        tests=(*_TESTS_HARNESS, *_TESTS_HARNESS_DOTFETCH),
+    ),
+    Mutant(
+        "defaults-of-a-foreign-schema-believed",
+        _HARNESS_TOOLS,
+        "        schema = {} if self.foreign_schema else self.input_schema\n",
+        "        schema = self.input_schema\n",
+        "a default claimed by a schema someone else wrote is not shown as fact",
+        tests=(*_TESTS_HARNESS, *_TESTS_HARNESS_DOTFETCH),
+    ),
+    Mutant(
+        "defaults-show-a-named-secret",
+        _HARNESS_TOOLS,
+        "    named = _SECRET_NAME.search(name) or _URL_PASSWORD",
+        "    named = _URL_PASSWORD",
+        "a default whose name says it is a secret is not shown",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "defaults-show-a-secret-by-its-form",
+        _HARNESS_TOOLS,
+        "    return named is not None or redact_secrets(value) != value\n",
+        "    return named is not None\n",
+        "a default that has the form of a key is not shown",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "defaults-gate-not-shown",
+        _HARNESS_LOOP,
+        "await self._verdict(seen, tool, self._state(",
+        "await self._verdict(call, tool, self._state(",
+        "the gate checks the call with the defaults it will run with",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "defaults-approver-not-shown",
+        _HARNESS_LOOP,
+        "asks and await self._approved(decision, seen)",
+        "asks and await self._approved(decision, call)",
+        "an approver sees the defaults of what they approve",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "defaults-earlier-calls-not-shown",
+        _HARNESS_LOOP,
+        '"arguments": self._rule_arguments(c)}',
+        '"arguments": c.arguments}',
+        "a rule about earlier calls sees their defaults",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "defaults-of-codes-calls-not-shown",
+        _HARNESS_LOOP,
+        "        return self.tools.get(name) or next((f[name] for f in within if name in f), None)\n",
+        "        return self.tools.get(name)\n",
+        "a rule about earlier calls sees the defaults of those an interpreter's code made",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "defaults-dry-run-not-shown",
+        _HARNESS_LOOP,
+        "copy.deepcopy(dict(seen.arguments))",
+        "copy.deepcopy(dict(call.arguments))",
+        "a dry run plans a call with its defaults",
+        tests=_TESTS_HARNESS_DRY_RUN,
+    ),
+    Mutant(
+        "defaults-pause-not-shown",
+        _HARNESS_LOOP,
+        "decision, shown=to_jsonable(seen.arguments))",
+        "decision)",
+        "whoever approves a paused call is shown its defaults",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "defaults-deferred-not-shown",
+        _HARNESS_LOOP,
+        "        return self._wait(call, seen, DEFERRED, decision, place)\n",
+        "        return self._wait(call, call, DEFERRED, decision, place)\n",
+        "whoever answers a deferred call is given its defaults",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "defaults-recheck-not-shown",
+        _HARNESS_LOOP,
+        "        checked = await self._verdict(seen, tool, state",
+        "        checked = await self._verdict(call, tool, state",
+        "the gate's check of a resumed call sees its defaults",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "defaults-shown-lost-in-checkpoint",
+        _HARNESS_RESUME,
+        '    if each.shown is not None:\n        item["shown"] = each.shown\n',
+        "",
+        "a checkpoint keeps what the person was shown",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "defaults-changed-after-approval",
+        _HARNESS_LOOP,
+        "        if waiting.shown is None or to_jsonable(seen.arguments) == waiting.shown:\n",
+        "        if True:\n",
+        "an approved call runs with the values the person saw, though a default changed since",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "defaults-new-since-approval",
+        _HARNESS_LOOP,
+        '    return call, call, None, ["the tool has changed since the call was approved"]\n',
+        "    return call, seen, kwargs, []\n",
+        "an approved call does not run with an argument the person was never shown",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "defaults-secret-in-a-description",
+        _HARNESS_INTERPRETER,
+        " if simple and not hidden(name, default) else ",
+        " if simple else ",
+        "the description of an interpreter does not give the model a secret default",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    # ---------------------------------------- a call the run's time limit cut off
+    Mutant(
+        "cut-off-call-not-run",
+        _HARNESS_LOOP,
+        "                cut_off = True\n                begun = self._begun_as(call)\n",
+        "                cut_off = True\n                begun = None\n",
+        "a call cut off after its tool had started is said to have run, so it is not made twice",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "cut-off-call-never-started",
+        _HARNESS_LOOP,
+        "        return call if id(call) in self._begun else None\n",
+        "        return call\n",
+        "a call cut off before its tool had started is said not to have run",
+        tests=(*_TESTS_HARNESS, *_TESTS_HARNESS_RESUME),
+    ),
+    Mutant(
+        "cut-off-call-as-written",
+        _HARNESS_LOOP,
+        "        return call if id(call) in self._begun else None\n",
+        "        return made if id(call) in self._begun else None\n",
+        "a call cut off is recorded with the arguments it ran with, a hook's change included",
+        tests=_TESTS_HARNESS,
+    ),
+    Mutant(
+        "cut-off-call-from-code",
+        _HARNESS_LOOP,
+        "        except asyncio.CancelledError:\n            begun = self._begun_as(call)\n",
+        "        except asyncio.CancelledError:\n            begun = None\n",
+        "a call by an interpreter's code, cut off after its tool started, is said to have run",
+        tests=_TESTS_HARNESS_INTERPRETER,
+    ),
+    Mutant(
+        "cut-off-call-on-resume",
+        _HARNESS_LOOP,
+        "        begun = self._begun_as(waiting.call)\n",
+        "        begun = None\n",
+        "a resumed call cut off after its tool started is said to have run",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    Mutant(
+        "cut-off-answer-not-read",
+        _HARNESS_LOOP,
+        "        if waiting.kind == DEFERRED and waiting.call.id in self._given:\n",
+        "        if False:\n",
+        "a deferred call whose answer came too late is not said to have never run",
+        tests=_TESTS_HARNESS_RESUME,
+    ),
+    # --------------------------------------------- a regression, or chance
+    Mutant(
+        "regression-gate-ignores-chance",
+        _REPORTING,
+        "for m in beyond_chance(self.p_values, self.alpha) if means[m] < -slack)",
+        "for m in self.deltas if means[m] < -slack)",
+        "with alpha set, a drop that chance explains is not a regression",
+        tests=_TESTS_REGRESSION_GATE,
+    ),
+    Mutant(
+        "regression-gate-tests-for-gains",
+        _REPORTING,
+        "sign_flip_p_value([-delta for delta in deltas])",
+        "sign_flip_p_value(deltas)",
+        "the paired gate tests for a drop, not a gain",
+        tests=_TESTS_REGRESSION_GATE,
+    ),
+    Mutant(
+        "regression-gate-uncorrected",
+        _REPORTING,
+        "        if p_values[metric] > alpha / (len(p_values) - len(named)):\n",
+        "        if p_values[metric] > alpha:\n",
+        "with several metrics an unchanged agent still fails in at most alpha of its runs",
+        tests=_TESTS_REGRESSION_GATE,
+    ),
+    Mutant(
+        "regression-gate-judges-one-row",
+        _REPORTING,
+        "(self.alpha is None and self.regressed_rows)",
+        "self.regressed_rows",
+        "with alpha set, one row that dropped does not fail the gate",
+        tests=_TESTS_REGRESSION_GATE,
+    ),
+    Mutant(
+        "regression-gate-ignores-tolerance",
+        _REPORTING,
+        "beyond_chance(self.p_values, self.alpha) if means[m] < -slack)",
+        "beyond_chance(self.p_values, self.alpha) if means[m] < 0)",
+        "a drop within the tolerance passes, however sure it is",
+        tests=_TESTS_REGRESSION_GATE,
+    ),
+    Mutant(
+        "regression-gate-that-cannot-fail",
+        "adapt_agent/cli/__init__.py",
+        "    elif args.fail_on_regression and comparison.cannot_fail:\n",
+        "    elif False:\n",
+        "a gate with too few rows for any drop to show fails, and says so",
+        tests=_TESTS_REGRESSION_GATE,
     ),
     # -------------------------------------------------- pausing and resuming
     Mutant(
