@@ -51,6 +51,7 @@ from datetime import UTC, datetime
 from typing import Any, NamedTuple
 from urllib.parse import unquote
 
+from adapt_agent._threads import carried, on_worker_thread
 from adapt_agent.adversarial.classifier import llm_classifier
 from adapt_agent.security._deadline import ScanDeadlineExceeded, check_deadline
 from adapt_agent.security._text import (
@@ -4003,14 +4004,12 @@ class AdversarialDefense:
                 return
             if succeeded:
                 future.set_result(value)
-            elif isinstance(value, StopIteration):  # a Future cannot carry one
-                future.set_exception(RuntimeError("classifier raised StopIteration"))
             else:
                 future.set_exception(value)
 
         def work() -> None:
             try:
-                outcome = (True, classifier(input_text))
+                outcome = (True, carried(classifier, input_text))
             except BaseException as exc:  # noqa: BLE001 - handed to the caller
                 outcome = (False, exc)
             finally:
@@ -4044,7 +4043,7 @@ class AdversarialDefense:
                 answer = await self._awaited(classifier(input_text))
             else:
                 if self.classifier_timeout is None:
-                    answer = await asyncio.to_thread(classifier, input_text)
+                    answer = await on_worker_thread(classifier, input_text)
                 else:
                     answer = await self._awaited(self._acall_within(classifier, input_text))
                 if inspect.isawaitable(answer):

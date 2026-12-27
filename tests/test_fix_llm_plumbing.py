@@ -1,20 +1,27 @@
 """Regression tests for the LLM-plumbing review fixes.
 
 Providers, the judge, retry, metrics, extractors, training config,
-introspection and baseline comparison. Each test names the failure it pins.
+introspection, baseline comparison and API keys. Each test names the failure it
+pins.
 """
 
 from __future__ import annotations
 
+import asyncio
+import http.client
 import logging
 import re
 import sys
+import traceback
 import types
 from types import SimpleNamespace
 
 import pytest
 
+from adapt_agent.core.messages import Message
+from adapt_agent.exceptions import FatalEvaluationError
 from adapt_agent.optimization import reporting
+from adapt_agent.optimization._credentials import read_key, refused_header
 from adapt_agent.optimization.config import (
     TrainingConfigError,
     attr_getter_setter,
@@ -24,14 +31,16 @@ from adapt_agent.optimization.config import (
     load_training_config,
     parse_training_config,
 )
-from adapt_agent.optimization.dataset import Example
+from adapt_agent.optimization.dataset import Example, GoldenDataset
 from adapt_agent.optimization.evals import evaluate_agent
+from adapt_agent.optimization.evaluation import EvaluationHarness
 from adapt_agent.optimization.extractors import extract_output_payload, extract_output_text
 from adapt_agent.optimization.introspection import introspect
 from adapt_agent.optimization.introspection import register as register_introspector
 from adapt_agent.optimization.judge import JudgeVerdict, LLMJudge
 from adapt_agent.optimization.metrics import (
     MAX_ROW_PATTERN_INPUT,
+    Metric,
     check_untrusted_pattern,
     checks,
     contains,
@@ -43,13 +52,22 @@ from adapt_agent.optimization.metrics import (
     token_f1,
 )
 from adapt_agent.optimization.providers import (
+    AnthropicProvider,
+    AzureOpenAIProvider,
     BedrockProvider,
+    CallableProvider,
     CohereProvider,
     EchoProvider,
     EmptyResponseError,
     GeminiProvider,
+    GroqProvider,
+    HuggingFaceProvider,
+    MistralProvider,
+    OpenAIProvider,
+    OpenRouterProvider,
     ProviderResponseError,
     RefusedResponseError,
+    TogetherProvider,
     TruncatedResponseError,
 )
 from adapt_agent.optimization.retry import RetryPolicy
@@ -630,3 +648,247 @@ def test_float_noise_is_not_a_regression_and_row_tolerance_is_separate():
 
 def test_regex_flags_argument_still_defaults_to_ignorecase():
     assert regex_match(r"yes", flags=re.IGNORECASE)("YES", None) == 1.0
+
+
+# -- API keys: a line break at the end, and errors that quote the header -------
+
+KEY = "made-up-key-0123456789"
+
+
+@pytest.mark.parametrize("found", [f"{KEY}\n", f"{KEY}\r\n", f"  {KEY}\t", KEY])
+def test_white_space_around_a_key_is_dropped(monkeypatch, found):
+    """A key read from a file, a mounted secret say, often ends in a line break."""
+    monkeypatch.setenv("SOME_API_KEY", found)
+    assert read_key(None, "SOME_API_KEY") == KEY
+    assert read_key(found) == KEY
+
+
+def test_the_first_key_that_is_set_is_used(monkeypatch):
+    monkeypatch.setenv("EMPTY_API_KEY", "\n")
+    monkeypatch.setenv("SOME_API_KEY", KEY)
+    monkeypatch.delenv("NO_API_KEY", raising=False)
+    assert read_key("given", "SOME_API_KEY") == "given"
+    assert read_key(" ", "NO_API_KEY", "EMPTY_API_KEY", "SOME_API_KEY") == KEY
+    assert read_key(None, "NO_API_KEY", "EMPTY_API_KEY") is None
+
+
+def test_a_key_that_is_not_text_is_left_as_it_is():
+    def fetched():
+        return KEY
+
+    assert read_key(fetched) is fetched
+    assert read_key(True) is True
+
+
+def stand_in_module(name, **contents):
+    made = types.ModuleType(name)
+    vars(made).update(contents)
+    return made
+
+
+MODEL = {"model": "m"}
+
+
+@pytest.mark.parametrize(
+    ("provider", "settings", "variable", "sdk", "client", "keyword"),
+    [
+        (AnthropicProvider, {}, "ANTHROPIC_API_KEY", "anthropic", "Anthropic", "api_key"),
+        (OpenAIProvider, {}, "OPENAI_API_KEY", "openai", "OpenAI", "api_key"),
+        (GroqProvider, MODEL, "GROQ_API_KEY", "openai", "OpenAI", "api_key"),
+        (TogetherProvider, MODEL, "TOGETHER_API_KEY", "openai", "OpenAI", "api_key"),
+        (OpenRouterProvider, MODEL, "OPENROUTER_API_KEY", "openai", "OpenAI", "api_key"),
+        (AzureOpenAIProvider, MODEL, "AZURE_OPENAI_API_KEY", "openai", "AzureOpenAI", "api_key"),
+        (GeminiProvider, {}, "GEMINI_API_KEY", "google.genai", "Client", "api_key"),
+        (GeminiProvider, {}, "GOOGLE_API_KEY", "google.genai", "Client", "api_key"),
+        (MistralProvider, {}, "MISTRAL_API_KEY", "mistralai.client", "Mistral", "api_key"),
+        (CohereProvider, {}, "COHERE_API_KEY", "cohere", "ClientV2", "api_key"),
+        (CohereProvider, {}, "CO_API_KEY", "cohere", "ClientV2", "api_key"),
+        (HuggingFaceProvider, MODEL, "HF_TOKEN", "huggingface_hub", "InferenceClient", "token"),
+        (
+            HuggingFaceProvider,
+            MODEL,
+            "HUGGINGFACEHUB_API_TOKEN",
+            "huggingface_hub",
+            "InferenceClient",
+            "token",
+        ),
+    ],
+)
+def test_every_provider_gives_its_sdk_the_key_alone(
+    monkeypatch, provider, settings, variable, sdk, client, keyword
+):
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "COHERE_API_KEY", "CO_API_KEY", "HF_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    built = []
+
+    def build(**given):
+        built.append(given[keyword])
+        return SimpleNamespace(**given)
+
+    stand_in = stand_in_module(sdk, **{client: build})
+    monkeypatch.setitem(sys.modules, sdk, stand_in)
+    if sdk == "google.genai":
+        monkeypatch.setitem(sys.modules, "google", stand_in_module("google", genai=stand_in))
+
+    monkeypatch.setenv(variable, f"{KEY}\n")
+    LLMJudge(provider(**settings)).check_ready()
+    monkeypatch.delenv(variable)
+    LLMJudge(provider(api_key=f"{KEY}\r\n", **settings)).check_ready()
+    assert built == [KEY, KEY]
+
+
+def refusal():
+    """What http.client says of a header with a line break in it. Nothing is sent."""
+    try:
+        http.client.HTTPConnection("127.0.0.1", 9).request(
+            "POST", "/", headers={"Authorization": f"Bearer {KEY}\n"}
+        )
+    except ValueError as exc:
+        return exc
+    raise AssertionError("the header was not refused")
+
+
+def test_the_refusal_of_each_http_client_is_recognised():
+    assert KEY in str(refusal())
+    assert refused_header(refusal()) is not None
+
+    h11 = pytest.importorskip("h11")  # what httpx, and so most of the SDKs, use
+    with pytest.raises(h11.LocalProtocolError) as caught:
+        h11.Request(method="POST", target="/", headers=[("authorization", f"Bearer {KEY}\n")])
+    assert KEY in str(caught.value)
+    assert refused_header(caught.value) is not None
+
+    requests = pytest.importorskip("requests")
+    for value in (f"Bearer {KEY}\n", f" {KEY}", f"Bearer {KEY}\n".encode()):
+        with pytest.raises(requests.exceptions.InvalidHeader) as refused:
+            requests.Request("POST", "http://x", headers={"Authorization": value}).prepare()
+        assert KEY in str(refused.value)
+        assert refused_header(refused.value) is not None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Connection error.",
+        "401 Unauthorized: invalid API key",
+        "Invalid value for the anthropic-beta header",
+        "row 3 has an invalid header; value 7 was expected",
+    ],
+)
+def test_another_error_is_not_taken_for_a_refused_header(text):
+    assert refused_header(ValueError(text)) is None
+
+
+def everything_shown(exc):
+    """All that a report, a log or a traceback would show of ``exc``."""
+    return f"{exc} {exc!r} {''.join(traceback.format_exception(exc))}"
+
+
+def refused(*args, **kwargs):
+    """As the Cohere, Mistral and Hugging Face SDKs do: the client's own error comes out."""
+    raise refusal()
+
+
+def refused_inside(*args, **kwargs):
+    """As the OpenAI SDK does: its own error says nothing, and the cause quotes the header."""
+    raise ConnectionError("Connection error.") from refusal()
+
+
+async def arefused_inside(*args, **kwargs):
+    refused_inside()
+
+
+def openai_client(create):
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+
+PROVIDER_CALLS = {
+    "complete": lambda p: p.complete("hi"),
+    "complete_json": lambda p: p.complete_json("hi", {"type": "object"}),
+    "respond": lambda p: p.respond([Message.user("hi")]),
+    "acomplete": lambda p: asyncio.run(p.acomplete("hi")),
+    "arespond": lambda p: asyncio.run(p.arespond([Message.user("hi")])),
+}
+
+
+@pytest.mark.parametrize("call", PROVIDER_CALLS)
+def test_no_call_of_a_provider_shows_the_header(call):
+    provider = OpenAIProvider(
+        "m", client=openai_client(refused_inside), async_client=openai_client(arefused_inside)
+    )
+    with pytest.raises(ValueError, match="The request was not sent") as caught:
+        PROVIDER_CALLS[call](provider)
+    assert KEY not in everything_shown(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("call", PROVIDER_CALLS)
+def test_any_other_error_of_a_provider_comes_out_as_it_is(call):
+    error = ConnectionError("Connection error.")
+
+    def fails(*args, **kwargs):
+        raise error
+
+    async def afails(*args, **kwargs):
+        raise error
+
+    provider = OpenAIProvider("m", client=openai_client(fails), async_client=openai_client(afails))
+    with pytest.raises(ConnectionError) as caught:
+        PROVIDER_CALLS[call](provider)
+    assert caught.value is error
+
+
+TWO_ROWS = GoldenDataset([Example("q1", "a"), Example("q2", "a")])
+
+REFUSED_JUDGES = [
+    refused,
+    refused_inside,
+    CallableProvider(refused),
+    CallableProvider(refused_inside),
+]
+
+
+@pytest.mark.parametrize("complete", REFUSED_JUDGES)
+def test_a_judge_whose_key_cannot_be_sent_says_so(complete, caplog):
+    """An error verdict, which it used to return, reads as a low grade."""
+    with caplog.at_level(logging.DEBUG), pytest.raises(ValueError) as caught:
+        LLMJudge(complete).score("q", "a")
+    assert "The request was not sent" in str(caught.value)
+    assert KEY not in everything_shown(caught.value) + caplog.text
+
+
+@pytest.mark.parametrize("complete", REFUSED_JUDGES)
+def test_a_judge_whose_key_cannot_be_sent_stops_the_evaluation(complete, caplog):
+    answered = []
+    harness = EvaluationHarness([LLMJudge(complete).as_metric()])
+    with caplog.at_level(logging.DEBUG), pytest.raises(FatalEvaluationError) as caught:
+        harness.evaluate(lambda q: answered.append(q) or "a", TWO_ROWS)
+    assert "The request was not sent" in str(caught.value)
+    assert KEY not in everything_shown(caught.value) + caplog.text
+    assert answered == ["q1"]
+
+
+def test_so_does_a_metric_of_your_own_whose_key_cannot_be_sent(caplog):
+    harness = EvaluationHarness([Metric(name="mine", fn=refused_inside)])
+    with caplog.at_level(logging.DEBUG), pytest.raises(FatalEvaluationError) as caught:
+        harness.evaluate(lambda q: "a", TWO_ROWS)
+    assert KEY not in everything_shown(caught.value) + caplog.text
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_report_does_not_show_the_header_of_an_agents_request(asynchronous, caplog):
+    async def aagent(question):
+        return refused()
+
+    harness = EvaluationHarness([exact_match()])
+    with caplog.at_level(logging.DEBUG):
+        if asynchronous:
+            report = asyncio.run(harness.aevaluate(aagent, TWO_ROWS))
+        else:
+            report = harness.evaluate(refused, TWO_ROWS)
+    errors = [row.error for row in report.results]
+    assert len(errors) == 2
+    assert all(error.startswith("The request was not sent") for error in errors)
+    written = reporting.to_json(report) + reporting.to_junit(report)
+    assert "The request was not sent" in written
+    assert KEY not in written + caplog.text + repr(report)

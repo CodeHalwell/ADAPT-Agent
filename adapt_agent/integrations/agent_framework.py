@@ -88,7 +88,6 @@ needs, so they work unchanged inside a running event loop.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import contextvars
 import fnmatch
@@ -98,6 +97,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.governance import (
     ALLOW,
     ASK,
@@ -692,7 +692,7 @@ def governance_function_middleware(
         arguments = arguments_dict(getattr(context, "arguments", None))
         state = as_state([], **context_state(context))
         with traced(observer, resolved.agent_id, operation):
-            decision = await asyncio.to_thread(
+            decision = await on_worker_thread(
                 resolved.check_tool_call, name, arguments, state=state
             )
             action = decision.action
@@ -706,7 +706,7 @@ def governance_function_middleware(
 
             await call_next()
 
-            result_decision = await asyncio.to_thread(
+            result_decision = await on_worker_thread(
                 resolved.check_tool_result,
                 name,
                 content_payload(getattr(context, "result", None)),
@@ -881,7 +881,7 @@ def governance_chat_middleware(
         if seen is None:
             seen = sessions.for_run(getattr(context, "session", None))
         # In a worker, or a regex pass over a long history stalls every request on the loop.
-        threats = await asyncio.to_thread(scan_history, model_gate, screened, seen)
+        threats = await on_worker_thread(scan_history, model_gate, screened, seen)
         if threats and model_gate.block_on_violation:
             raise SecurityBlockedError(
                 model_gate._reason("Model input blocked by security controls"), threats
@@ -933,7 +933,7 @@ async def screen_response(
         )
         return
     with span.ends_on_error():
-        await asyncio.to_thread(
+        await on_worker_thread(
             resolved.review_output, output_payload(getattr(context, "result", None))
         )
     span.end("completed")
@@ -1077,7 +1077,7 @@ def agent_middleware(
     async def adapt_governance(context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
         messages = list(getattr(context, "messages", []) or [])
         # `state=` is required, or a configured policy_enforcer never runs.
-        await asyncio.to_thread(
+        await on_worker_thread(
             resolved.review_input,
             [messages, *content_payload(messages)],
             state=as_state(messages, **context_state(context)),

@@ -29,7 +29,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.exceptions import AdaptError, FatalEvaluationError
+from adapt_agent.optimization._credentials import hides_keys
 from adapt_agent.optimization.dataset import Example, GoldenDataset
 from adapt_agent.optimization.extractors import extract_output_text, usage_numbers
 from adapt_agent.optimization.metrics import Metric, MetricFn, coerce_metric
@@ -1356,7 +1358,7 @@ class EvaluationHarness:
         while True:
             try:
                 if held is not None:
-                    await asyncio.to_thread(held.open)
+                    await on_worker_thread(held.open)
                 return await self._acall_agent(runner, payload), attempt, None
             except asyncio.CancelledError:
                 raise
@@ -1367,6 +1369,7 @@ class EvaluationHarness:
                 await asyncio.sleep(delay)
                 attempt += 1
 
+    @hides_keys
     def _call_agent(self, runner: Callable[[Any], Any], payload: Any) -> AgentRun:
         """One call to the agent, within ``timeout`` when one is set."""
         payload = own_copy(payload)
@@ -1379,6 +1382,7 @@ class EvaluationHarness:
                 output = call_with_timeout(runner, payload, timeout, self._abandoned)
         return AgentRun(require_finished(output), tuple(inside))
 
+    @hides_keys
     async def _acall_agent(self, runner: Callable[[Any], Awaitable[Any]], payload: Any) -> AgentRun:
         """One awaited call to the agent, within ``timeout`` when one is set."""
         payload = own_copy(payload)
@@ -1498,7 +1502,7 @@ class EvaluationHarness:
             try:
                 return await self._arun_row(in_its_world, index, example, held)
             finally:
-                await asyncio.to_thread(held.close)
+                await on_worker_thread(held.close)
 
     async def _arun_row(
         self,
@@ -1522,7 +1526,7 @@ class EvaluationHarness:
         latency = time.perf_counter() - start
         if exc is not None:
             return self._error_result(index, example, latency, exc, attempts=attempts)
-        return await asyncio.to_thread(
+        return await on_worker_thread(
             in_world, self._score_one, index, example, run, latency, attempts
         )
 
@@ -1766,7 +1770,7 @@ class EvaluationHarness:
                     index, example, time.perf_counter() - start, exc, total_attempts, records
                 )
             records.append(
-                await asyncio.to_thread(
+                await on_worker_thread(
                     self._score_turn, index, example, position, turn, run, turn_start, history
                 )
             )
@@ -1928,7 +1932,7 @@ class EvaluationHarness:
         while True:
             try:
                 with collecting_declared_fallbacks():
-                    return metric(output, example.expected, example), False, None
+                    return self._call_metric(metric, output, example), False, None
             except Exception as exc:
                 fallback, spent = failure_notes(exc, declared)
                 if is_not_applicable(exc):
@@ -1941,6 +1945,11 @@ class EvaluationHarness:
                     return self._metric_failed(metric, exc, index, attempt, fallback)
                 self._wait_to_retry_metric(metric, exc, index, attempt, elapsed)
                 attempt += 1
+
+    @staticmethod
+    @hides_keys
+    def _call_metric(metric: Metric, output: Any, example: Example) -> float:
+        return metric(output, example.expected, example)
 
     def _raise_if_fatal(self, metric: Metric, exc: Exception, index: int) -> None:
         """Stop the evaluation if ``exc`` says the metric cannot grade anything."""

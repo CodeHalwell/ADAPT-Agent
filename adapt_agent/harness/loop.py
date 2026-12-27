@@ -138,6 +138,7 @@ import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.governance import ALLOW, ASK, BLOCK, GovernanceGate, ToolDecision
 from adapt_agent.core.messages import (
     TRUNCATED_STOP_REASONS,
@@ -619,7 +620,7 @@ async def take_up(
     store = agent.checkpoints if parent is None else None
     if store is not None:
         digest = None if origin is None else origin.digest
-        record = await asyncio.to_thread(claim, store, record, origin=digest, state=run_state)
+        record = await on_worker_thread(claim, store, record, origin=digest, state=run_state)
     return _Resuming(restored, record, decided, given, below)
 
 
@@ -692,7 +693,7 @@ async def result_checkpoint(agent: Agent, result: RunResult) -> Checkpoint:
             f"this copy of paused run {result.run_id} carries no checkpoint (a stream's copy "
             f"leaves it out), and agent {agent.name!r} has no checkpoint store to find it in"
         )
-    record = await asyncio.to_thread(store.get, checkpoint_key(result.run_id))
+    record = await on_worker_thread(store.get, checkpoint_key(result.run_id))
     if record is None:
         raise ValueError(
             f"no checkpoint is kept for run {result.run_id}: it has finished, or has been "
@@ -1830,7 +1831,7 @@ class _Run:
     async def _provider_call(self, link: _Link, snapshot: tuple[Message, ...]) -> ModelResponse:
         kwargs: dict[str, Any] = {"tools": self.specs, "system": self.system, **link.settings}
         if self.sync_model:
-            return await asyncio.to_thread(link.provider.respond, snapshot, **kwargs)
+            return await on_worker_thread(link.provider.respond, snapshot, **kwargs)
         return await link.provider.arespond(snapshot, **kwargs)
 
     def _fell_back(self, link: _Link, before: _Link, failure: Exception | None) -> None:
@@ -2944,7 +2945,7 @@ class _Run:
             if inspect.iscoroutinefunction(approver):
                 answer = await approver(decision, call)
             else:
-                answer = await asyncio.to_thread(approver, decision, call)
+                answer = await on_worker_thread(approver, decision, call)
                 if inspect.isawaitable(answer):
                     answer = await answer
         except Exception as exc:  # noqa: BLE001 - a failing approver denies
@@ -3166,7 +3167,7 @@ class _Run:
         if self.store is None or not self.turns:
             return
         record = self._snapshot()
-        await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+        await on_worker_thread(self.store.put, checkpoint_key(self.run_id), record)
         self._kept_record = record
 
     async def _keep_paused(self) -> Checkpoint:
@@ -3176,7 +3177,7 @@ class _Run:
         self._paused_after = self._elapsed()
         record = self._snapshot(self._paused, self._paused_after)
         if self.store is not None:
-            await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+            await on_worker_thread(self.store.put, checkpoint_key(self.run_id), record)
         self._kept_record = record
         return Checkpoint(record)
 
@@ -3198,7 +3199,7 @@ class _Run:
                 taint=self.taint.carried(),
                 stretch=self.stretch,
             )
-            await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+            await on_worker_thread(self.store.put, checkpoint_key(self.run_id), record)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:  # noqa: BLE001 - the run's own error is raised
@@ -3216,7 +3217,7 @@ class _Run:
         if self.store is None or self._kept_record is None:
             return
         try:
-            await asyncio.to_thread(self.store.delete, checkpoint_key(self.run_id))
+            await on_worker_thread(self.store.delete, checkpoint_key(self.run_id))
         except Exception as exc:  # noqa: BLE001 - the run has finished
             logger.warning(
                 "%s: run %s's checkpoint was not deleted: %s",

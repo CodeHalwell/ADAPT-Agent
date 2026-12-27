@@ -147,7 +147,6 @@ screens it before returning anything -- at the cost of delivering nothing early.
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import functools
 import inspect
@@ -158,6 +157,7 @@ import shlex
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.governance import (
     DEFAULT_MAX_SCAN_SECONDS,
     GovernanceGate,
@@ -257,7 +257,7 @@ async def session_state(state: StateSource) -> dict[str, Any]:
     elif inspect.iscoroutinefunction(state):
         value = state()
     else:
-        value = await asyncio.to_thread(state)
+        value = await on_worker_thread(state)
     if inspect.isawaitable(value):
         value = await value
     if not isinstance(value, Mapping):
@@ -508,7 +508,7 @@ def hook_callback(
                 raise TypeError(f"{event} hook input is {type(hook_input).__name__}, not a dict")
             session = await session_state(state)
             # Off the event loop: a scan of a large tool result is CPU work.
-            return await asyncio.to_thread(handler, hook_input, session)
+            return await on_worker_thread(handler, hook_input, session)
         except Exception as exc:
             # No verdict is a refusal, answered here first; the matcher's on_failure says the same.
             logger.warning("ADAPT-Agent hook for %s failed closed", event, exc_info=True)

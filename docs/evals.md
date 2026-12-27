@@ -255,7 +255,8 @@ scoring every row. `evaluate_agent` also builds the judge's SDK client before
 the first row runs (`judge.check_ready()`), so a missing provider SDK or
 missing credentials (no API key; for Bedrock, no resolvable AWS credentials)
 stop the run before the agent has answered anything. A key that is present
-but wrong is only discovered by the first call. In tests,
+but wrong is only discovered by the first call. White space around a key is
+dropped, so one read from a file may end in a line break. In tests,
 pass a deterministic stub callable -- see
 [`examples/08_agent_evals.py`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/examples/08_agent_evals.py).
 
@@ -877,10 +878,11 @@ says what it cost. Otherwise the part that is known is `partial_cost_usd`. It
 counts towards `max_cost`, but neither a constraint on cost nor a search for a
 cheaper agent takes it for the whole.
 
-A judge's tokens are added as `judge_input_tokens` etc. The built-in providers
-keep them per thread, so this holds at any concurrency; a provider of your own
-that only exposes `last_usage` is read on the serial path alone, since with
-concurrent rows its last call may belong to another row.
+A judge's tokens are added as `judge_input_tokens` etc., for every grading when
+it takes several `samples`. The built-in providers keep them per thread, so this
+holds at any concurrency; a provider of your own that only exposes `last_usage`
+is read on the serial path alone, since with concurrent rows its last call may
+belong to another row.
 
 ## What counts as "transient"
 

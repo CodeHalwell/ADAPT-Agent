@@ -117,6 +117,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any, ClassVar, Literal
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.governance import GovernanceGate
 from adapt_agent.core.messages import Message
 from adapt_agent.harness._redaction import public
@@ -463,7 +464,7 @@ class Composition:
         resumed = prepare(self, state, decisions, results)
         if self.checkpoints is not None:
             # Claimed in the store: a second resume of the same state is refused, with nothing run.
-            resumed.record = await asyncio.to_thread(claim, self.checkpoints, resumed.record)
+            resumed.record = await on_worker_thread(claim, self.checkpoints, resumed.record)
         run = _CompositionRun(self, deps=deps, sync_model=sync_model, resume=resumed)
         return await run.execute(None)
 
@@ -1479,7 +1480,7 @@ class _CompositionRun:
         if self.store is None:
             return
         record = self._snapshot(results, [], position, self._elapsed())
-        await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+        await on_worker_thread(self.store.put, checkpoint_key(self.run_id), record)
         self._kept_record = record
 
     async def _keep_paused(self, ending: _Ending, duration_s: float) -> CompositionCheckpoint:
@@ -1497,7 +1498,7 @@ class _CompositionRun:
             paused.append(PausedStep(result.agent, result.checkpoint, held.exit_requested))
         record = self._snapshot(ending.results, paused, self._position, duration_s)
         if self.store is not None:
-            await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+            await on_worker_thread(self.store.put, checkpoint_key(self.run_id), record)
         self._kept_record = record
         return CompositionCheckpoint(record)
 
@@ -1538,7 +1539,7 @@ class _CompositionRun:
                     if run._resuming is not None
                 },
             )
-            await asyncio.to_thread(self.store.put, checkpoint_key(self.run_id), record)
+            await on_worker_thread(self.store.put, checkpoint_key(self.run_id), record)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:  # noqa: BLE001 - the run's own error is raised
@@ -1556,7 +1557,7 @@ class _CompositionRun:
         if self.store is None or self._kept_record is None:
             return
         try:
-            await asyncio.to_thread(self.store.delete, checkpoint_key(self.run_id))
+            await on_worker_thread(self.store.delete, checkpoint_key(self.run_id))
         except Exception as exc:  # noqa: BLE001 - the run has finished
             logger.warning(
                 "%s: run %s's checkpoint was not deleted: %s",

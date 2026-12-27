@@ -78,11 +78,11 @@ writes to the state.
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.governance import (
     BLOCK,
     DEFAULT_MAX_SCAN_SECONDS,
@@ -350,10 +350,10 @@ class _ToolGovernor:
         with traced(self.observer, self.gate.agent_id, f"langgraph.tool:{name}"):
             state = self._state(request)
             # Screens are CPU work, so in a worker; the copied context keeps interrupt() working.
-            outcome = await asyncio.to_thread(self._before, request, state)
+            outcome = await on_worker_thread(self._before, request, state)
             if not is_request(outcome):
                 return outcome
-            return await asyncio.to_thread(self._after, outcome, await handler(outcome), state)
+            return await on_worker_thread(self._after, outcome, await handler(outcome), state)
 
     # -- stages ------------------------------------------------------------------
 
@@ -625,8 +625,8 @@ class _ModelGovernor:
     async def awrap(self, request: Any, handler: Callable[[Any], Awaitable[Any]]) -> Any:
         # In a worker thread: on the loop, one long history would stall every run sharing it.
         with traced(self.observer, self.controls.agent_id, "langgraph.model_call"):
-            request = await asyncio.to_thread(self._before, request)
-            return await asyncio.to_thread(self._after, await handler(request))
+            request = await on_worker_thread(self._before, request)
+            return await on_worker_thread(self._after, await handler(request))
 
     def _before(self, request: Any) -> Any:
         """Screen ``request.messages``: what this call sends, after every earlier edit."""

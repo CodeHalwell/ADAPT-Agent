@@ -42,6 +42,7 @@ it as ``complete(prompt, system=rubric)``, so a conforming callable accepts a
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import html
 import itertools
@@ -59,6 +60,7 @@ from dataclasses import dataclass, field
 from types import MethodType
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from adapt_agent.optimization._credentials import hides_keys
 from adapt_agent.optimization.retry import (
     DEFAULT_RETRY_POLICY,
     RetryPolicy,
@@ -624,11 +626,11 @@ class LLMJudge:
         own ``pass`` field is advisory: honouring it let a reply of
         ``{"score": 2, "pass": true}`` pass at a 0.7 threshold.
         """
-        self._reset_call_usage()
-        raw, failure = self._complete_detailed(
-            user, system=system, propagate_transient=propagate_transient, schema=_SCORE_SCHEMA
-        )
-        usage = self._call_usage()
+        with self._own_usage():
+            raw, failure = self._complete_detailed(
+                user, system=system, propagate_transient=propagate_transient, schema=_SCORE_SCHEMA
+            )
+            usage = self._call_usage()
         if raw is None:
             return self._error_verdict(
                 failure or _Failure("provider_error"), "judge unavailable", usage=usage
@@ -658,17 +660,20 @@ class LLMJudge:
             usage=usage,
         )
 
-    def _reset_call_usage(self) -> None:
-        """Forget this thread's previous provider usage before a grading call."""
-        reset = getattr(self.complete, "_reset_thread_usage", None)
-        if callable(reset):
-            try:
-                reset()
-            except Exception:  # noqa: BLE001 -- usage is telemetry, never fatal
-                pass
+    def _own_usage(self) -> contextlib.AbstractContextManager[Any]:
+        """Has the provider count one grading apart, then add it to the thread's count.
+
+        Wiping that count instead, as this once did, left whoever counts a whole
+        metric or proposal with the tokens and cost of its last grading only.
+        """
+        own = getattr(self.complete, "_own_usage", None)
+        counting = own() if callable(own) else None
+        if isinstance(counting, contextlib.AbstractContextManager):
+            return counting
+        return contextlib.nullcontext()  # a plain function: it reports no usage
 
     def _call_usage(self) -> Any:
-        """The provider usage this thread accumulated since the last reset."""
+        """What the provider has counted on this thread (see :meth:`_own_usage`)."""
         read = getattr(self.complete, "_thread_usage", None)
         if callable(read):
             try:
@@ -1074,14 +1079,15 @@ class LLMJudge:
         """Log and stamp an auth, permission or configuration error; whether it was one.
 
         Configuration errors are matched on the exact type (a provider error
-        subclassing one keeps the ordinary handling). Retrying them only repeats
-        the bug, and scoring them ``on_error`` hides it behind a
+        subclassing one keeps the ordinary handling), or are stamped fatal
+        already, as the one for a key that cannot be sent is. Retrying them only
+        repeats the bug, and scoring them ``on_error`` hides it behind a
         plausible-looking number.
         """
         name = type(exc).__name__
         if any(tag in name for tag in ("Authentication", "Permission", "InvalidAPIKey")):
             logger.error("Judge completion failed with auth/permission error: %s", exc)
-        elif type(exc) in _CONFIGURATION_ERRORS:
+        elif type(exc) in _CONFIGURATION_ERRORS or getattr(exc, "adapt_fatal", False) is True:
             logger.error(
                 "Judge completion failed with a configuration/programming error "
                 "(%s); this judge cannot grade anything as configured: %s",
@@ -1158,6 +1164,7 @@ class LLMJudge:
         logger.warning("Judge completion failed, returning None: %s", exc)
         return False
 
+    @hides_keys
     def _invoke(self, prompt: str, system: str | None, schema: dict[str, Any] | None = None) -> Any:
         """Invoke ``self.complete``, passing ``system`` only if it is accepted.
 

@@ -145,6 +145,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, 
 from concurrent.futures import CancelledError, Future
 from typing import Any
 
+from adapt_agent._threads import carried
 from adapt_agent.core.messages import (
     Block,
     Message,
@@ -720,7 +721,7 @@ async def on_own_thread(fn: Callable[..., Any], *args: Any) -> Any:
 
     def target() -> None:
         try:
-            value = context.run(fn, *args)
+            value = context.run(carried, fn, *args)
         except BaseException as exc:  # noqa: BLE001 - handed to the awaiting task
             error = exc
             hand_back(lambda: done.set_exception(error))

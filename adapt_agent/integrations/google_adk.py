@@ -187,7 +187,6 @@ cannot evaluate as violated, so the state each hook builds is fixed:
 
 from __future__ import annotations
 
-import asyncio
 import collections
 import contextlib
 import warnings
@@ -195,6 +194,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.governance import (
     BLOCK,
     DEFAULT_MAX_SCAN_SECONDS,
@@ -1038,7 +1038,7 @@ def plugin_class(base: type) -> type:
         ) -> Any:
             if not self.screen_user_message:
                 return None
-            return await asyncio.to_thread(
+            return await on_worker_thread(
                 self.governor.on_user_message, invocation_context, user_message
             )
 
@@ -1049,27 +1049,23 @@ def plugin_class(base: type) -> type:
             self.governor.after_run(invocation_context)
 
         async def before_model_callback(self, *, callback_context: Any, llm_request: Any) -> Any:
-            return await asyncio.to_thread(
-                self.governor.before_model, callback_context, llm_request
-            )
+            return await on_worker_thread(self.governor.before_model, callback_context, llm_request)
 
         async def after_model_callback(self, *, callback_context: Any, llm_response: Any) -> Any:
             if not self.screen_output:
                 return None
-            return await asyncio.to_thread(
-                self.governor.after_model, callback_context, llm_response
-            )
+            return await on_worker_thread(self.governor.after_model, callback_context, llm_response)
 
         async def on_event_callback(self, *, invocation_context: Any, event: Any) -> Any:
             # Live runs only: elsewhere the model callbacks have seen the text.
             if not self.screen_output or not is_live(invocation_context):
                 return None
-            return await asyncio.to_thread(self.governor.live_event, invocation_context, event)
+            return await on_worker_thread(self.governor.live_event, invocation_context, event)
 
         async def before_tool_callback(
             self, *, tool: Any, tool_args: dict[str, Any], tool_context: Any
         ) -> dict[str, Any] | None:
-            return await asyncio.to_thread(self.governor.before_tool, tool, tool_args, tool_context)
+            return await on_worker_thread(self.governor.before_tool, tool, tool_args, tool_context)
 
         async def after_tool_callback(
             self,
@@ -1079,7 +1075,7 @@ def plugin_class(base: type) -> type:
             tool_context: Any,
             result: dict[str, Any],
         ) -> dict[str, Any] | None:
-            return await asyncio.to_thread(
+            return await on_worker_thread(
                 self.governor.after_tool, tool, tool_args, tool_context, result
             )
 
@@ -1180,14 +1176,14 @@ def governance_callbacks(
 
     # Parameter names are ADK's canonical ones: ADK passes them as keywords.
     async def before_model_callback(callback_context: Any, llm_request: Any) -> Any:
-        return await asyncio.to_thread(governor.before_model, callback_context, llm_request)
+        return await on_worker_thread(governor.before_model, callback_context, llm_request)
 
     callbacks: dict[str, Any] = {"before_model_callback": before_model_callback}
 
     if screen_output:
 
         async def after_model_callback(callback_context: Any, llm_response: Any) -> Any:
-            return await asyncio.to_thread(governor.after_model, callback_context, llm_response)
+            return await on_worker_thread(governor.after_model, callback_context, llm_response)
 
         callbacks["after_model_callback"] = after_model_callback
 
@@ -1196,12 +1192,12 @@ def governance_callbacks(
         async def before_tool_callback(
             tool: Any, args: dict[str, Any], tool_context: Any
         ) -> dict[str, Any] | None:
-            return await asyncio.to_thread(governor.before_tool, tool, args, tool_context)
+            return await on_worker_thread(governor.before_tool, tool, args, tool_context)
 
         async def after_tool_callback(
             tool: Any, args: dict[str, Any], tool_context: Any, tool_response: Any
         ) -> dict[str, Any] | None:
-            return await asyncio.to_thread(
+            return await on_worker_thread(
                 governor.after_tool, tool, args, tool_context, tool_response
             )
 

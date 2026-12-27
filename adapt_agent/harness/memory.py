@@ -71,13 +71,13 @@ are ``<name>.tool.remember.description`` and ``<name>.tool.recall.description``.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, TypeGuard
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.memory import MemorySystem
 from adapt_agent.harness.context_providers import ContextProvider
 from adapt_agent.harness.run_context import RunContext
@@ -275,7 +275,7 @@ class Memory(ContextProvider):
         scope = self.scope_for(ctx)
         if scope is None:
             return None
-        notes = await asyncio.to_thread(self.find, scope, "", self.preload)
+        notes = await on_worker_thread(self.find, scope, "", self.preload)
         if not notes:
             return None
         return PRELOAD_HEADING + "\n\n" + "\n".join(f"- {note}" for note in notes)

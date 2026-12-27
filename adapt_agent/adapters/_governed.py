@@ -69,6 +69,7 @@ import weakref
 from collections.abc import AsyncIterable, Callable, Generator, Iterable, Mapping
 from typing import Any, cast
 
+from adapt_agent._threads import on_worker_thread
 from adapt_agent.adapters.base import BaseAdapter
 from adapt_agent.adversarial import AdversarialDefense
 from adapt_agent.core.governance import (
@@ -144,7 +145,7 @@ async def aresolve_result(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await aresolve_result(await value)
     if inspect.isgenerator(value):
-        return await asyncio.to_thread(list, value)
+        return await on_worker_thread(list, value)
     return value
 
 
@@ -942,7 +943,7 @@ class _GovernedAgent:
         try:
             if self._adapter._run_content(run_kwargs):
                 # A scan, like the others: off the loop.
-                await asyncio.to_thread(self._adapter._screen_run_content, run_kwargs)
+                await on_worker_thread(self._adapter._screen_run_content, run_kwargs)
             timeout = self._adapter.run_timeout
             if timeout is None:
                 result = await self._arun(payload, run_kwargs)
@@ -978,7 +979,7 @@ class _GovernedAgent:
         runner = self._arunner
         if inspect.iscoroutinefunction(runner) or inspect.isasyncgenfunction(runner):
             return self._adapter._call_runner(runner, payload, **run_kwargs)
-        return await asyncio.to_thread(self._adapter._call_runner, runner, payload, **run_kwargs)
+        return await on_worker_thread(self._adapter._call_runner, runner, payload, **run_kwargs)
 
     # -- governance stages shared by execute() and aexecute() ----------------
 
@@ -1253,7 +1254,7 @@ async def adrive(stages: Generator[Any, list[str], Any], scan: Callable[[Any], l
     try:
         payload = next(stages)
         while True:
-            threats = await asyncio.to_thread(scan, payload)
+            threats = await on_worker_thread(scan, payload)
             payload = stages.send(threats)
     except StopIteration as done:
         return done.value
