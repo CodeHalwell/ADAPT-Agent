@@ -95,10 +95,10 @@ def test_a_check_may_take_a_second_and_leaves_no_limit_behind(
 
 
 def test_a_long_list_of_distinct_ids_is_an_ordinary_call() -> None:
-    """Compared two by two, five thousand would use up the second."""
+    """Compared two by two, twenty thousand would take many times the second there is."""
     unique = {"properties": {"ids": {"uniqueItems": True}}}
-    assert validate(unique, {"ids": list(range(5_000))}) == []
-    assert validate(unique, {"ids": [f"order-{i}" for i in range(5_000)]}) == []
+    assert validate(unique, {"ids": list(range(20_000))}) == []
+    assert validate(unique, {"ids": [f"order-{i}" for i in range(20_000)]}) == []
 
 
 @pytest.mark.parametrize(
