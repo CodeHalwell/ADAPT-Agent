@@ -1794,6 +1794,118 @@ def test_max_tool_calls_answers_the_rest_without_running_them() -> None:
     assert len(model.requests) == 1
 
 
+async def never(*args: Any) -> Any:
+    await asyncio.sleep(30)
+
+
+class SlowGate(GovernanceGate):
+    """A gate that never gets round to one of its two checks of a call."""
+
+    def __init__(self, phase: str):
+        super().__init__()
+        self.phase = phase
+
+    async def acheck_tool_call(self, *args: Any, **kw: Any) -> Any:
+        return await (never() if self.phase == "call" else super().acheck_tool_call(*args, **kw))
+
+    async def acheck_tool_result(self, *args: Any, **kw: Any) -> Any:
+        return await never()
+
+
+async def runs_then_waits(ctx: Any, call: Any, call_next: Any) -> Any:
+    await call_next()
+    await never()
+
+
+@pytest.mark.parametrize(
+    ("ran", "calls", "options"),
+    [
+        (True, 1, {}),
+        (True, 2, {}),
+        (True, 1, {"hooks": Hooks(around_tool=runs_then_waits)}),
+        (True, 2, {"hooks": Hooks(after_tool=never)}),
+        (True, 1, {"gate": SlowGate("result")}),
+        (False, 1, {"hooks": Hooks(before_tool=never)}),
+        (False, 2, {"gate": SlowGate("call")}),
+        (False, 1, {"approve": never}),
+        (False, 2, {"hooks": Hooks(around_tool=never)}),
+    ],
+)
+def test_a_call_cut_off_by_the_time_limit_is_said_to_have_run_if_it_did(
+    ran: bool, calls: int, options: dict[str, Any]
+) -> None:
+    """Told a payment "was not run", a model would make it again."""
+    from adapt_agent.harness import ToolFinished
+
+    paid: list[str] = []
+
+    @tool(parallel_safe=True, needs_approval="approve" in options)
+    async def pay(order_id: str) -> str:
+        """Pay for an order."""
+        paid.append(order_id)
+        if not options:
+            await never()
+        return "paid"
+
+    made = [("pay", {"order_id": str(n)}) for n in range(calls)]
+    agent, _ = make_agent(
+        [tool_calls(*made), reply("never")], tools=[pay], max_seconds=0.3, **options
+    )
+
+    async def collect() -> list[Any]:
+        return [event async for event in agent.astream("go")]
+
+    events = asyncio.run(collect())
+    result = events[-1].result
+    answer = (
+        "Tool 'pay' did not finish within the run's time limit. It had started, so it may have "
+        "taken effect: check before calling it again."
+        if ran
+        else "Tool call 'pay' was not run: it did not finish within the run's time limit."
+    )
+    assert result.stop_reason == "timeout" and bool(paid) is ran
+    blocks = result.messages[-1].tool_results
+    assert [(b.content, b.is_error) for b in blocks] == [(answer, True)] * calls
+    # The gate passed the arguments of a call that ran, so a stream shows them, as it recorded them.
+    seen = [arguments if ran else {} for _, arguments in made]
+    assert [e.call.arguments for e in events if isinstance(e, ToolFinished)] == seen
+    assert [call.arguments for call in result.trajectory.tool_calls] == seen
+    assert [call.result for call in result.trajectory.tool_calls] == [answer] * calls
+
+
+def test_a_call_cut_off_is_recorded_with_the_arguments_it_ran_with() -> None:
+    @tool
+    async def pay(order_id: str) -> str:
+        """Pay for an order."""
+        return str(await never())
+
+    hooks = Hooks(before_tool=lambda ctx, call: {"order_id": "8"})
+    script = [tool_calls(("pay", {"order_id": "7"})), reply("never")]
+    agent, _ = make_agent(script, tools=[pay], hooks=hooks, max_seconds=0.3)
+    (call,) = agent.run("go").trajectory.tool_calls
+    assert call.arguments == {"order_id": "8"} and "It had started" in call.result
+
+
+def test_a_call_that_ran_in_an_earlier_turn_does_not_speak_for_a_later_one() -> None:
+    waits = iter([False, True])
+
+    async def before(ctx: Any, call: Any) -> None:
+        if next(waits):
+            await never()
+
+    @tool
+    def pay(order_id: str) -> str:
+        """Pay for an order."""
+        return "paid"
+
+    same = tool_calls(("pay", {"order_id": "7"}))  # one object, for both turns
+    agent, _ = make_agent(
+        [same, same, reply("never")], tools=[pay], hooks=Hooks(before_tool=before), max_seconds=0.3
+    )
+    first, second = agent.run("go").trajectory.tool_calls
+    assert first.result == "paid" and "was not run" in second.result
+
+
 def test_max_seconds() -> None:
     """The limit is long for a test: a full garbage collection can take a fifth of
     a second in a run of the whole suite, and the tool has to start before the limit."""

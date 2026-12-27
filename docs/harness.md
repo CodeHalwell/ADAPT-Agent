@@ -814,7 +814,7 @@ few-shot text, so the part that stays the same from run to run comes first.
 | `refusal` | The model declined. Any tool calls in that turn are not run. |
 | `max_turns` | `max_turns` model calls were made (default 10). |
 | `max_tool_calls` | `max_tool_calls` tool calls were handled (refused and invalid ones count); the rest of that turn's calls were answered without running. |
-| `timeout` | `max_seconds` passed. A tool still running is answered as timed out. |
+| `timeout` | `max_seconds` passed. A tool still running is answered as one that did not finish (see below). |
 | `budget` | The run spent its [budget](#budgets). The tool calls in the reply that spent it were answered without running. |
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
 | `awaiting_approval` | The run is waiting for a person: a decision on a call (`approve=DEFER`) or a deferred tool's result. `pending` lists the calls; `agent.resume`, a session's `resume` or a composition's `resume` carries the run on (see [pausing and resuming](#pausing-and-resuming) and [pausing a composition](#pausing-a-composition)). |
@@ -826,6 +826,11 @@ few-shot text, so the part that stays the same from run to run comes first.
 A turn cut off by the token limit or the context window raises
 `TruncatedResponseError`, and its tool calls are not run: they may be
 incomplete.
+
+A tool that `max_seconds` cuts off may have done its work, and a plain function
+runs on to its end. So its call is answered as one that did not finish and may have
+taken effect, which tells the model to check before it makes the call again. A call
+whose tool had not started is answered as not run.
 
 ### Budgets
 

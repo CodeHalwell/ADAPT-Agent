@@ -459,6 +459,29 @@ def test_a_call_the_time_limit_cuts_off_is_recorded() -> None:
     assert "did not finish within the run's time limit" in result.trajectory.tool_calls[2].result
 
 
+@pytest.mark.parametrize("ran", [True, False])
+def test_a_call_the_time_limit_cuts_off_is_said_to_have_run_if_it_did(ran: bool) -> None:
+    async def never(*args: Any) -> Any:
+        await asyncio.sleep(30)
+
+    @tool(needs_approval=not ran)
+    async def pay(order_id: str) -> str:
+        """Pay for an order."""
+        return str(await never())
+
+    hooks = Hooks(before_tool=lambda _, call: {"order_id": "8"} if call.name == "pay" else None)
+    paying = agent([code("pay('7')")], pay, max_seconds=1.0, approve=never, hooks=hooks)
+
+    async def collect() -> list[Any]:
+        return [event async for event in paying.astream("go")]
+
+    shown_to_all = asyncio.run(collect())[-1].result
+    outer, inner = shown_to_all.trajectory.tool_calls
+    assert "It had started, so it may have taken effect" in outer.result  # its code had
+    assert ("It had started" if ran else "'pay' was not run: it did not finish") in inner.result
+    assert inner.arguments == ({"order_id": "8"} if ran else {})
+
+
 # -- hooks, dry runs, streams, logs and traces ------------------------------------------
 
 

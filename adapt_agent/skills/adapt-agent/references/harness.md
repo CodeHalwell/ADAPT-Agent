@@ -91,6 +91,8 @@ and carries on.
 
 - The schema comes from the type hints, the description from the docstring. A tool
   with no description is refused.
+- A tool that `max_seconds` cut off may have done its work, and its result says so:
+  check before making the call again.
 - `@tool(timeout=, strict=True, parallel_safe=True, read_only=True, untrusted=True, needs_approval=True, deferred=True)`.
   Mark a tool `parallel_safe` or `read_only` only if it just reads, and
   `untrusted` if it returns what somebody else wrote (web pages, email). A policy

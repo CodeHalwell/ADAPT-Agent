@@ -972,6 +972,67 @@ def test_max_seconds_bounds_each_stretch_and_waiting_is_not_counted() -> None:
     assert paused.duration_s < done.duration_s <= paused.duration_s + took
 
 
+@pytest.mark.parametrize(
+    ("name", "given", "options", "said", "verdicts"),
+    [
+        ("pay", {"decisions": {"a": True}}, {}, "It had started, so it may have", [True]),
+        ("pay", {"decisions": {"a": True}}, {"slow_check": True}, "was not run: it did", [False]),
+        (
+            "ask",
+            {"results": {"a": "paid"}},
+            {"after_tool": True},
+            "answer was not read: it",
+            [None],
+        ),
+        ("ask", {"results": {"a": "paid"}}, {"no_time": True}, "answer was not read: the", [None]),
+        ("pay", {"decisions": {"a": True}}, {"no_time": True}, "was not run: the run's", [False]),
+    ],
+)
+def test_a_resumed_call_the_time_limit_stops_is_said_to_have_run_if_it_did(
+    name: str, given: dict[str, Any], options: dict[str, bool], said: str, verdicts: list[Any]
+) -> None:
+    """A deferred call that somebody has answered counts as one that ran."""
+    resumed: list[bool] = []
+
+    async def never(*args: Any) -> Any:
+        await asyncio.sleep(30)
+
+    class SlowGate(GovernanceGate):
+        async def acheck_tool_call(self, *args: Any, **kw: Any) -> Any:
+            if resumed and options.get("slow_check"):
+                await never()
+            return await super().acheck_tool_call(*args, **kw)
+
+    @tool(needs_approval=True)
+    async def pay(order_id: str) -> str:
+        """Pay for an order."""
+        return str(await never())
+
+    @tool(deferred=True)
+    def ask(order_id: str) -> str:
+        """Ask the office to pay for an order."""
+        raise AssertionError("a deferred tool is never called")
+
+    agent = Agent(
+        model=ScriptedProvider([tool_calls(call_tool(name, {"order_id": "7"}, id="a"))]),
+        tools=[pay, ask],
+        gate=SlowGate(),
+        approve=DEFER,
+        hooks=Hooks(after_tool=never) if options.get("after_tool") else (),
+    )
+    paused = agent.run("Pay for order 7")
+    resumed.append(True)
+    agent.max_seconds = 0.0 if options.get("no_time") else 0.3
+    done = agent.resume(paused, **given)
+    (call,) = done.trajectory.tool_calls
+    assert done.stop_reason == "timeout" and said in call.result
+    assert call.arguments == {"order_id": "7"}
+    assert [v.approved for v in done.decisions if v.phase == "call"] == verdicts
+    (made,) = done.messages[1].tool_calls
+    (answer,) = done.messages[2].tool_results
+    assert made.arguments == {"order_id": "7"} and answer.content == call.result and answer.is_error
+
+
 def test_the_taint_carries_on_and_the_recheck_sees_it() -> None:
     states: list[Any] = []
 
