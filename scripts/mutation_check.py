@@ -205,8 +205,8 @@ _TESTS_LONG_MARKS = tests("long_mark_runs")
 _TESTS_JUDGE_COST = tests("judge_reliability_and_cost")
 _TESTS_MODEL_ADDRESSES = tests("model_addresses")
 _TESTS_NUMBERS = tests("number_reading")
-_TESTS_PROVIDER_KEYS = tests("provider_keys")
-_TESTS_THREADS = tests("threads")
+_TESTS_PROVIDER_KEYS = tests("fix_llm_plumbing")
+_TESTS_THREADS = tests("async_governance")
 _TESTS_OPTIMIZER = tests(
     "eval_reporting",
     "evaluation",
