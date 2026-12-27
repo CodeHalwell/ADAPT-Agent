@@ -189,6 +189,9 @@ class Waiting:
         place: Its place among the paused turn's tool calls.
         slot: Its place in the run's trajectory, held for it.
         below: For a nested call, the sub-agent's paused run.
+        shown: Its arguments as a person is shown them, as JSON data: with
+            the defaults of those the call leaves out. ``None`` for a nested
+            call, and in a checkpoint from a release that showed no defaults.
     """
 
     call: ToolUseBlock
@@ -197,6 +200,12 @@ class Waiting:
     place: int = -1
     slot: int = -1
     below: Checkpoint | None = None
+    shown: Mapping[str, Any] | None = None
+
+    @property
+    def arguments(self) -> Mapping[str, Any]:
+        """The arguments the person was shown."""
+        return self.call.arguments if self.shown is None else self.shown
 
     def pending(self) -> PendingCall:
         """The call as :attr:`RunResult.pending <adapt_agent.harness.result.RunResult.pending>`
@@ -206,7 +215,7 @@ class Waiting:
         return PendingCall(
             id=self.call.id,
             name=self.call.name,
-            arguments=copy.deepcopy(dict(self.call.arguments)),
+            arguments=copy.deepcopy(dict(self.arguments)),
             kind=self.kind,
             reason=decision.reason if approval and decision is not None else None,
             threats=tuple(decision.threats) if approval and decision is not None else (),
@@ -369,6 +378,8 @@ def waiting_to_dict(each: Waiting) -> dict[str, Any]:
         "place": each.place,
         "slot": each.slot,
     }
+    if each.shown is not None:
+        item["shown"] = each.shown
     if each.decision is not None:
         item["decision"] = decision_to_dict(each.decision)
     if each.below is not None:
@@ -580,7 +591,10 @@ def waiting_from_dict(
         return Waiting(ran, kind, None, place, slot, below(item, depth))
     if "below" in item:
         raise ValueError("only a sub-agent's call holds a paused run")
-    return Waiting(ran, kind, decision_from_dict(item["decision"]), place, slot)
+    shown = item.get("shown")
+    if shown is not None and not isinstance(shown, Mapping):
+        raise ValueError("a waiting call's arguments must be a mapping")
+    return Waiting(ran, kind, decision_from_dict(item["decision"]), place, slot, shown=shown)
 
 
 def check_waiting(waiting: Sequence[Waiting], answers: Sequence[ToolResultBlock | None]) -> None:

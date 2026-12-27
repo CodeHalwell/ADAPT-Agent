@@ -226,7 +226,9 @@ does nothing when its key is missing. That is the long-standing behaviour and
 is convenient for optional flags; it is the wrong default for a control.
 `PolicyEnforcer(strict_lookups=True)` makes a missing key an evaluation error
 like any other, which then follows `fail_closed`. An explicit `None` is data,
-not a missing key: `state['tier'] == None` still works. `and`/`or`
+not a missing key: `state['tier'] == None` still works. In a
+[harness agent](harness.md#the-loop-and-where-the-gate-runs) an argument with a
+default is never missing: a rule sees the default. `and`/`or`
 short-circuit as in Python, so `tool['name'] == 'refund' and
 tool['arguments']['amount'] > 500` never looks at `amount` for another tool.
 

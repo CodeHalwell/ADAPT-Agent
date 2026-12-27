@@ -219,6 +219,19 @@ allows everything. Pass a gate with a `defense`, a `firewall`, a
 start. See the [security model](security.md) and
 [policy enforcement](policy.md).
 
+**The gate sees the defaults too.** An argument the model left out is given its
+default before the gate looks, and a person is asked about the same arguments,
+so a rule on `tool['arguments']['amount']` is checked against what the tool will
+use. This covers the fields of a dataclass or a Pydantic model, and the earlier
+calls in `state`. The history, the trajectory and a stream keep the call as the
+model made it.
+
+Two kinds of default are not shown: one that looks like a secret, by its name
+(`api_key`, `token`, `password`) or its form, and an object that JSON has no form
+for. No such list is complete, so take a key from the run's
+[dependencies](#dependencies-and-the-run-context) and not from a default. For a
+tool on someone else's server, an MCP server's say, the gate sees what is sent.
+
 **Policy rules see the run.** `check_tool_call` receives the run state as
 `state`: `agent_id`, `turn`, `messages`, `tool_calls` and `tool_call_count`,
 what untrusted content the run has read: `tainted`, `taint_level` and
@@ -254,7 +267,7 @@ policy rule with `action="require_approval"`), or to a tool made with
 `needs_approval=True`, goes to `approve`:
 
 - a function `(decision, call) -> bool`, sync or async, which can look at
-  `call.name` and `call.arguments`;
+  `call.name` and `call.arguments` (the defaults of any left out included);
 - `True`, to approve every such call;
 - `None` or `False` (the default), to refuse them;
 - `DEFER`, to pause the run until a person decides (see
@@ -399,7 +412,8 @@ cannot get anything past the gate.
 the call a hook is given are its own copies, so changing one in place changes
 nothing: return a replacement instead. What a hook returns is copied too, so
 an object it keeps cannot change the run later. (`after_tool`'s value is the
-tool's own.) An approver is given a copy of the call for the same reason.
+tool's own.) An approver is given a copy of the call for the same reason. A
+`before_tool` hook sees the call before any defaults are filled in.
 
 The transcript keeps the call the model actually made even when `before_tool`
 changed its arguments, so the history stays append-only; the trajectory
@@ -1714,6 +1728,9 @@ What resuming does:
   blocked, and the person's decision stands in for the approver only where the
   gate still asks (its verdict has `approved=True`). A denied call is answered
   as not approved, as a refused call is (`approved=False`).
+- An approved call runs with the arguments the person was shown. If your code
+  has changed a default in the meantime, the old one is used; if the tool has
+  gained an argument, the call is not run, as nobody approved it.
 - It is the same run: the run id, turns, tool calls, spend, taint and state
   (`RunContext.state`, which policy rules read as `session_state`) carry on,
   and the result covers all of it. `max_turns`, `max_tool_calls` and the

@@ -158,6 +158,18 @@ def test_the_model_is_offered_one_tool_whose_description_lists_the_functions() -
     ) in spec.description
 
 
+def test_the_description_does_not_give_away_a_default_that_may_be_a_secret() -> None:
+    @tool
+    def call(url: str, api_key: str = "0123456789", retries: int = 3) -> str:
+        """Call a service."""
+        return "called"
+
+    provider = ScriptedProvider([reply("done")])
+    Agent(model=provider, tools=[CodeInterpreter(tools=[call])]).run("go")
+    (spec,) = provider.requests[0].tools
+    assert "def call(url: str, api_key: str = ..., retries: int = 3) -> str:" in spec.description
+
+
 def test_code_gives_back_what_it_prints_then_its_last_value() -> None:
     result = agent([code("print('one')", "print('two')", "{'a': (1, None)}")]).run("go")
     assert shown(result) == ['one\ntwo\n{"a": [1, null]}']
@@ -520,6 +532,25 @@ def test_a_stream_shows_the_codes_calls_and_hides_the_arguments_of_a_refused_one
         {"order_id": "1"},
         {},
     ]
+
+
+def test_the_gate_sees_the_defaults_of_the_codes_calls() -> None:
+    """Of the call being checked, and of those before it, whoever made them."""
+    seen: list[Any] = []
+
+    class Watching(GovernanceGate):
+        def check_tool_call(
+            self, tool_name: str, arguments: Any = None, *, state: Any = None
+        ) -> Any:
+            if tool_name == "find_order":
+                before = [c["arguments"] for c in state["tool_calls"] if c["name"] == "find_order"]
+                seen.append((arguments, before))
+            return super().check_tool_call(tool_name, arguments, state=state)
+
+    turns = [code("find_order('1')", "find_order('2')"), code("find_order('3')", id="c2")]
+    agent(turns, find_order, gate=Watching()).run("go")
+    whole = [{"order_id": n, "verbose": False} for n in "123"]
+    assert seen == [(whole[0], []), (whole[1], whole[:1]), (whole[2], whole[:2])]
 
 
 def test_a_harvested_row_holds_the_codes_calls_and_not_the_code(tmp_path: Path) -> None:

@@ -259,7 +259,7 @@ from adapt_agent.harness.subagents import (
 )
 from adapt_agent.harness.subagents import answer as sub_answer
 from adapt_agent.harness.taint import Carried, Taint, from_history
-from adapt_agent.harness.tools import Tool, ToolFailed, render_result
+from adapt_agent.harness.tools import Tool, ToolFailed, render_result, to_jsonable
 from adapt_agent.integrations._common import end_trace_error, error_summary, gate_view
 from adapt_agent.optimization.extractors import CODE_CALL, ToolCall, Trajectory
 from adapt_agent.optimization.pricing import usage_cost
@@ -823,6 +823,8 @@ class _Run:
         self._pending: list[ToolCall] = []
         # The calls made so far by the code an interpreter is running, and whether each ran.
         self._from_code: list[tuple[ToolCall, bool]] = []
+        # The arguments a rule is shown of each earlier call, by id(entry) (see _rule_arguments).
+        self._shown_as: dict[int, tuple[ToolCall, Mapping[str, Any]]] = {}
         self._batch_failed = False
         # Each verdict's place in a concurrent group (ids can repeat, or be empty), to sort them.
         self._places: dict[int, int] = {}
@@ -2840,15 +2842,19 @@ class _Run:
         place: int | None,
     ) -> _Decided:
         """The gate's check of a call that is ready to run, and the
-        approver's say where the gate asks for one (see :meth:`_decide`). A
-        call whose own ``ask`` questions spent the last of the budget is not
-        run, and nobody is asked to approve it."""
+        approver's say where the gate asks for one (see :meth:`_decide`). Both
+        see what will run: the call with the default of each argument it leaves
+        out (see :meth:`Tool.with_defaults
+        <adapt_agent.harness.tools.Tool.with_defaults>`). A call whose own
+        ``ask`` questions spent the last of the budget is not run, and nobody
+        is asked to approve it."""
+        seen = dataclasses.replace(call, arguments=tool.with_defaults(call.arguments, kwargs))
         # This call is not pending yet, so every pending call counts.
-        decision = await self._verdict(call, tool, self._state(self.turns, self.messages), span)
+        decision = await self._verdict(seen, tool, self._state(self.turns, self.messages), span)
         if not decision.blocked and self._budget_reached():
             return self._overspent(call, decision, place)
         if decision.needs_approval:
-            answer = await self._ask(call, tool, decision, place)
+            answer = await self._ask(call, seen, tool, decision, place)
             if answer is not None:
                 return answer
         else:
@@ -2856,9 +2862,9 @@ class _Run:
             if decision.blocked:
                 return self._refuse(call, decision.reason, decision.threats)
         if self.dry_run and not runs_dry(tool):
-            return self._plan(call, tool, DEFERRED if tool.deferred else ALLOWED)
+            return self._plan(call, seen, tool, DEFERRED if tool.deferred else ALLOWED)
         if tool.deferred:
-            return self._defer(call, decision, place)
+            return self._defer(call, seen, decision, place)
         return call, tool, kwargs
 
     def _overspent(self, call: ToolUseBlock, decision: ToolDecision, place: int | None) -> _Outcome:
@@ -2892,17 +2898,23 @@ class _Run:
         return decision
 
     async def _ask(
-        self, call: ToolUseBlock, tool: Tool, decision: ToolDecision, place: int | None
+        self,
+        call: ToolUseBlock,
+        seen: ToolUseBlock,
+        tool: Tool,
+        decision: ToolDecision,
+        place: int | None,
     ) -> _Outcome | Waiting | None:
         """What comes of a call the gate says needs approval: ``None`` once the
         approver has said yes, else the call's answer. With nobody to ask, it
-        is refused, in a dry run as in any other."""
+        is refused, in a dry run as in any other. ``seen`` is the call as the
+        gate saw it, and as a person is asked about it."""
         asks = decision.resolve(approvals_supported=self.approver is not None or self.defer) == ASK
         if asks and self.dry_run:
-            return self._plan(call, tool, APPROVAL, decision)
+            return self._plan(call, seen, tool, APPROVAL, decision)
         if asks and self.defer:
-            return self._wait(call, APPROVAL, decision, place)
-        approved = asks and await self._approved(decision, call)
+            return self._wait(call, seen, APPROVAL, decision, place)
+        approved = asks and await self._approved(decision, seen)
         if approved:
             self._approvals[id(call)] = call
         self._record(GateVerdict("call", call.id, decision, approved), place)
@@ -2911,12 +2923,18 @@ class _Run:
         )
 
     def _plan(
-        self, call: ToolUseBlock, tool: Tool, kind: str, asked: ToolDecision | None = None
+        self,
+        call: ToolUseBlock,
+        seen: ToolUseBlock,
+        tool: Tool,
+        kind: str,
+        asked: ToolDecision | None = None,
     ) -> _Outcome:
         """A dry run's answer to a call that got this far: a note that it was
-        not run, with the call listed in :attr:`planned`. ``asked`` is the
-        gate's ask, for a call that would have needed approval; as for a call
-        that waits, no verdict is recorded for it, since nobody has given one.
+        not run, with the call, as the gate saw it (``seen``), listed in
+        :attr:`planned`. ``asked`` is the gate's ask, for a call that would
+        have needed approval; as for a call that waits, no verdict is recorded
+        for it, since nobody has given one.
 
         An untrusted tool's call taints the run, as its result would have, so
         the checks of later calls see what they would in a real run. The note
@@ -2924,7 +2942,7 @@ class _Run:
         sees it.
         """
         reason, threats = (None, ()) if asked is None else (asked.reason, asked.threats)
-        arguments = copy.deepcopy(dict(call.arguments))
+        arguments = copy.deepcopy(dict(seen.arguments))
         self.planned.append(PendingCall(call.id, call.name, arguments, kind, reason, threats))
         if tool.untrusted:
             self.taint.read(call.name)
@@ -3227,11 +3245,16 @@ class _Run:
             )
 
     def _wait(
-        self, call: ToolUseBlock, kind: str, decision: ToolDecision, place: int | None
+        self,
+        call: ToolUseBlock,
+        seen: ToolUseBlock,
+        kind: str,
+        decision: ToolDecision,
+        place: int | None,
     ) -> _Outcome | Waiting:
         """``call`` waits: for a person's decision (``kind`` approval) or a
         deferred tool's result. Its answer, and its verdict for an approval,
-        come on resume.
+        come on resume. The person is shown it as the gate saw it (``seen``).
 
         Resuming names each call by its id, so a call with none of its own
         (empty, or one a call already waiting in the turn has) cannot wait: it
@@ -3243,7 +3266,7 @@ class _Run:
                 self._record(GateVerdict("call", call.id, decision, False), place)
             return self._error(call, _NO_ID.format(tool=call.name), ran=False)
         self._waiting_ids.add(call.id)
-        return Waiting(copy.deepcopy(call), kind, decision)
+        return Waiting(copy.deepcopy(call), kind, decision, shown=to_jsonable(seen.arguments))
 
     def _hold(self, call: ToolUseBlock, below: Checkpoint) -> _Outcome | Waiting:
         """``call``, an agent tool's, waits for its sub-agent's paused run,
@@ -3261,14 +3284,14 @@ class _Run:
         return Waiting(copy.deepcopy(call), NESTED, None, below=below)
 
     def _defer(
-        self, call: ToolUseBlock, decision: ToolDecision, place: int | None
+        self, call: ToolUseBlock, seen: ToolUseBlock, decision: ToolDecision, place: int | None
     ) -> _Outcome | Waiting:
-        """A call to a deferred tool, which the gate has passed: it waits for
-        its result. In a nested run that cannot pause (see :meth:`_can_pause`),
-        it is answered as not run."""
+        """A call to a deferred tool, which the gate has passed as ``seen``:
+        it waits for its result. In a nested run that cannot pause (see
+        :meth:`_can_pause`), it is answered as not run."""
         if not self._can_pause():
             return self._error(call, _NOT_DEFERRED.format(tool=call.name), ran=False)
-        return self._wait(call, DEFERRED, decision, place)
+        return self._wait(call, seen, DEFERRED, decision, place)
 
     def _waiting_limit(self) -> str | None:
         """The limit that stops a call the run waited on from being answered.
@@ -3411,20 +3434,21 @@ class _Run:
         through the gate's call check again, with the arguments it was paused
         with and the run's state now: a call the gate now blocks stays
         blocked, and the decision stands in for the approver only where the
-        gate still asks (``approved=True``). Then it runs as any call does; a
-        deferred tool's call waits for its result instead.
+        gate still asks (``approved=True``). Then it runs as any call does, as
+        the person saw it (see :func:`as_shown`); a deferred tool's call waits
+        for its result instead.
         """
         call = waiting.call
         if not self._decided[call.id]:
             asked = self._record_unapproved(waiting)
             return self._refuse(call, not_approved(call, asked), asked.threats)
-        self._approvals[id(call)] = call
-        kwargs, problems = tool.prepare(call.arguments)
+        call, seen, kwargs, problems = as_shown(waiting, tool)
         if kwargs is None:
             return self._invalid(call, problems)
+        self._approvals[id(call)] = call
         state = self._state(self.turns, self.messages, held)
         # A person has just approved it, so no Ask is put again.
-        checked = await self._verdict(call, tool, state, span, advised=False)
+        checked = await self._verdict(seen, tool, state, span, advised=False)
         action = checked.resolve(approvals_supported=True)
         approved: bool | None = None
         if checked.needs_approval:
@@ -3434,7 +3458,7 @@ class _Run:
         if action == BLOCK:
             return self._refuse(call, checked.reason, checked.threats)
         if tool.deferred:
-            return self._defer(call, checked, None)
+            return self._defer(call, seen, checked, None)
         return await self._run(call, tool, kwargs, span, held)
 
     # -- the run log ----------------------------------------------------------------
@@ -3591,11 +3615,30 @@ class _Run:
             "agent_id": self.agent.name,
             "turn": turn,
             "messages": [plain_message(message) for message in messages],
-            "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in handled],
+            "tool_calls": [{"name": c.name, "arguments": self._rule_arguments(c)} for c in handled],
             "tool_call_count": len(handled),
             **self.taint.state(),
             "session_state": json_copy(self.state, "the run's state"),
         }
+
+    def _rule_arguments(self, made: ToolCall) -> Mapping[str, Any]:
+        """The arguments of ``made``, a call handled earlier, as the gate saw
+        them: the record holds the model's own, without the defaults."""
+        known = self._shown_as.get(id(made))
+        if known is None:
+            tool = self._tool_called(made.name)
+            kwargs = None if tool is None else tool.prepare(made.arguments)[0]
+            arguments: Mapping[str, Any] = made.arguments
+            if tool is not None and kwargs is not None:
+                arguments = tool.with_defaults(made.arguments, kwargs)
+            known = self._shown_as[id(made)] = (made, arguments)
+        return known[1]
+
+    def _tool_called(self, name: str) -> Tool | None:
+        """The tool ``name``: one the model is offered, or one an
+        interpreter's code can call."""
+        within = (t.sandbox.functions for t in self.tools.values() if isinstance(t, CodeTool))
+        return self.tools.get(name) or next((f[name] for f in within if name in f), None)
 
     def _remaining(self) -> float | None:
         if self.deadline is None:
@@ -3657,6 +3700,29 @@ def not_approved(call: ToolUseBlock, decision: ToolDecision) -> str:
     """Why ``call``, which the gate asked a person to approve, was refused."""
     found = ", ".join(decision.threats) or "approval required"
     return f"Tool call {call.name!r} was not approved: {found}."
+
+
+def as_shown(
+    waiting: Waiting, tool: Tool
+) -> tuple[ToolUseBlock, ToolUseBlock, dict[str, Any] | None, list[str]]:
+    """A call a person approved, ready to run as it was shown to them: the
+    call, as the gate is to see it, and what :meth:`Tool.prepare
+    <adapt_agent.harness.tools.Tool.prepare>` says.
+
+    It is the call as it was made, whose defaults the code still has. If the
+    code has changed since, it is given the values the person saw; and if
+    those are no longer all it would run with, it does not run.
+    """
+    call = waiting.call
+    for arguments in (call.arguments, waiting.arguments):
+        call = dataclasses.replace(call, arguments=arguments)
+        kwargs, problems = tool.prepare(arguments)
+        if kwargs is None:
+            return call, call, None, problems
+        seen = dataclasses.replace(call, arguments=tool.with_defaults(arguments, kwargs))
+        if waiting.shown is None or to_jsonable(seen.arguments) == waiting.shown:
+            return call, seen, kwargs, []
+    return call, call, None, ["the tool has changed since the call was approved"]
 
 
 def checked(decided: Any) -> ToolUseBlock:

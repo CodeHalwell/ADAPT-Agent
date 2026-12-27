@@ -22,6 +22,7 @@ import pytest
 import adapt_agent
 from adapt_agent.core.governance import GovernanceGate, ToolPolicy
 from adapt_agent.core.messages import Message, ToolUseBlock
+from adapt_agent.core.policy import PolicyEnforcer
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.harness import (
     DEFER,
@@ -490,7 +491,172 @@ def test_the_restored_history_is_screened_again() -> None:
     assert desk.ran == ran and len(model.requests) == 1
 
 
+# -- the arguments a call leaves out ------------------------------------------------------
+
+
+def pay(order_id: str, amount: float = 100.0) -> tuple[Any, ...]:
+    """Pay for an order."""
+    return (order_id, amount)
+
+
+def pay_more(order_id: str, amount: float = 5000.0) -> tuple[Any, ...]:
+    """Pay for an order."""
+    return (order_id, amount)
+
+
+def pay_and_gift(order_id: str, amount: float = 100.0, gift: str = "a car") -> tuple[Any, ...]:
+    """Pay for an order."""
+    return (order_id, amount, gift)
+
+
+def paused_payment(first: Any, then: Any, **options: Any) -> tuple[RunResult, Agent]:
+    """A run paused before a payment that names no amount, and the agent that is
+    to resume it, whose code may have changed since."""
+    options.setdefault("gate", gate(require_approval=["pay"]))
+    turn = tool_calls(call_tool("pay", {"order_id": "7"}, id="a"))
+    agents = [
+        Agent(
+            model=ScriptedProvider(script),
+            tools=[tool(name="pay")(fn)],
+            approve=DEFER,
+            name="till",
+            **options,
+        )
+        for fn, script in ((first, [turn]), (then, [reply("ok")]))
+    ]
+    return agents[0].run("Pay for order 7"), agents[1]
+
+
+def shown_and_kept(paused: RunResult) -> dict[str, Any]:
+    """The paused run's checkpoint, as a store gives it back."""
+    assert paused.checkpoint is not None
+    return dict(json.loads(json.dumps(paused.checkpoint.to_record())))
+
+
+@pytest.mark.parametrize(
+    ("then", "ran", "recorded"),
+    [
+        (pay, ("7", 100.0), {"order_id": "7"}),
+        (pay_more, ("7", 100.0), {"order_id": "7", "amount": 100.0}),  # what was approved
+        (pay_and_gift, None, {"order_id": "7", "amount": 100.0}),  # nobody approved a car
+    ],
+)
+def test_an_approved_call_runs_as_the_person_was_shown_it(
+    then: Any, ran: Any, recorded: dict[str, Any]
+) -> None:
+    paused, agent = paused_payment(pay, then)
+    (pending,) = paused.pending
+    assert pending.arguments == {"order_id": "7", "amount": 100.0}
+
+    done = agent.resume(shown_and_kept(paused), decisions={"a": True})
+    (call,) = done.trajectory.tool_calls
+    assert call.arguments == recorded
+    if ran is None:
+        assert "was not run. the tool has changed since the call was approved" in str(call.result)
+    else:
+        assert call.result == ran
+
+
+def test_a_default_made_afresh_for_each_call_is_the_one_the_person_saw() -> None:
+    made = iter(["r1", "r2", "r3"])
+
+    @dataclasses.dataclass
+    class Payment:
+        order_id: str
+        reference: str = dataclasses.field(default_factory=lambda: next(made))
+
+    def refer(order_id: str, payment: Payment = None) -> str:  # type: ignore[assignment]
+        """Pay for an order."""
+        return payment.reference
+
+    refer.__annotations__["payment"] = Payment
+    turn = tool_calls(call_tool("refer", {"order_id": "7", "payment": {"order_id": "7"}}, id="a"))
+    agent = Agent(
+        model=ScriptedProvider([turn, reply("ok")]),
+        tools=[refer],
+        approve=DEFER,
+        gate=gate(require_approval=["refer"]),
+    )
+    paused = agent.run("Pay for order 7")
+    shown = paused.pending[0].arguments["payment"]["reference"]
+    done = agent.resume(shown_and_kept(paused), decisions={"a": True})
+    assert done.trajectory.tool_calls[0].result == shown
+
+
+def test_a_checkpoint_from_before_defaults_were_shown_still_resumes() -> None:
+    paused, agent = paused_payment(pay, pay)
+    record = shown_and_kept(paused)
+    del record["paused"]["waiting"][0]["shown"]
+    done = agent.resume(record, decisions={"a": True})
+    assert done.trajectory.tool_calls[0].result == ("7", 100.0)
+
+    record["paused"]["waiting"][0]["shown"] = ["7", 100.0]
+    with pytest.raises(ValueError, match="arguments must be a mapping"):
+        agent.resume(record, decisions={"a": True})
+
+
+@pytest.mark.parametrize(("limit", "outcome"), [(50, "block"), (500, "allow")])
+def test_the_recheck_sees_the_defaults_too(limit: int, outcome: str) -> None:
+    enforcer = PolicyEnforcer()
+    rule = f"tool['arguments']['amount'] > {limit}"
+    paused, agent = paused_payment(pay, pay)
+    enforcer.add_rule("limit", "A limit", rule, action="block")
+    agent.gate = GovernanceGate(policy_enforcer=enforcer)
+    done = agent.resume(shown_and_kept(paused), decisions={"a": True})
+    assert [v.outcome for v in done.decisions if v.phase == "call"] == [outcome]
+
+
+def test_a_resumed_runs_rules_see_the_defaults_of_the_calls_before_the_pause() -> None:
+    seen: list[Any] = []
+
+    class Watching(GovernanceGate):
+        def check_tool_call(
+            self, tool_name: str, arguments: Any = None, *, state: Any = None
+        ) -> Any:
+            seen.append([call["arguments"] for call in state["tool_calls"]])
+            return super().check_tool_call(tool_name, arguments, state=state)
+
+    @tool(name="pay_first")
+    def paid(order_id: str, amount: float = 100.0) -> str:
+        """Pay for an order."""
+        return "paid"
+
+    turn = tool_calls(
+        call_tool("pay_first", {"order_id": "1"}, id="a"),
+        call_tool("pay", {"order_id": "2"}, id="b"),
+    )
+    options: dict[str, Any] = {
+        "tools": [paid, tool(pay)],
+        "approve": DEFER,
+        "gate": Watching(tool_policy=ToolPolicy(require_approval=["pay"])),
+    }
+    paused = Agent(model=ScriptedProvider([turn]), **options).run("Pay")
+    agent = Agent(model=ScriptedProvider([reply("ok")]), **options)
+    agent.resume(shown_and_kept(paused), decisions={"b": True})
+    before = [{"order_id": "1", "amount": 100.0}]
+    assert seen == [[], before, before]
+
+
 # -- deferred tools -----------------------------------------------------------------------
+
+
+def test_whoever_answers_a_deferred_call_is_given_its_defaults() -> None:
+    @tool(deferred=True)
+    def pay_by_hand(order_id: str, amount: float = 100.0) -> str:
+        """Pay for an order, in the office."""
+        raise AssertionError("a deferred tool is never called")
+
+    turn = tool_calls(call_tool("pay_by_hand", {"order_id": "7"}, id="a"))
+    model = ScriptedProvider([turn, reply("ok")])
+    agent = Agent(
+        model=model, tools=[pay_by_hand], gate=gate(require_approval=["pay_by_hand"]), approve=DEFER
+    )
+    asked = agent.run("Pay for order 7")
+    waiting = agent.resume(asked, decisions={"a": True})
+    whole = {"order_id": "7", "amount": 100.0}
+    assert [(p.kind, p.arguments) for p in asked.pending] == [("approval", whole)]
+    assert [(p.kind, p.arguments) for p in waiting.pending] == [("deferred", whole)]
+    assert agent.resume(waiting, results={"a": "paid"}).output == "ok"
 
 
 def test_a_deferred_result_goes_through_the_hooks_and_the_result_check() -> None:

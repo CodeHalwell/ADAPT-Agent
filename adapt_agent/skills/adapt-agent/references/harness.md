@@ -111,6 +111,8 @@ and carries on.
 
 - `approve=` takes a function `(decision, call) -> bool`, plain or async. Only
   `True` approves; without an approver, a call that needs one is refused.
+- The gate, the approver and policy rules see the default of each argument the
+  model left out. Do not put a key in a default: use `deps=`.
 - `approve=DEFER` pauses instead: the run returns with
   `stop_reason="awaiting_approval"`. Carry it on with
   `agent.resume(result.checkpoint, decisions={call.key: True})`, taking each key

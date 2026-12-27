@@ -302,6 +302,28 @@ def test_your_own_functions_are_trusted_and_not_screened() -> None:
     assert [v.phase for v in result.decisions] == ["call", "result"]
 
 
+@pytest.mark.parametrize(("source", "amount"), [("python_function", 100), ("mcp_server", None)])
+def test_only_your_own_functions_defaults_are_shown_to_the_gate(source: str, amount: Any) -> None:
+    """dotfetch's schema gives them; someone else's is not taken at its word."""
+    seen: list[Any] = []
+
+    class Watching(GovernanceGate):
+        def check_tool_call(
+            self, tool_name: str, arguments: Any = None, *, state: Any = None
+        ) -> Any:
+            seen.append(arguments.get("amount"))
+            return super().check_tool_call(tool_name, arguments, state=state)
+
+    fields = {"order_id": {"type": "string"}, "amount": {"type": "number", "default": 100}}
+    fetcher = FakeFetcher(
+        refund(source=source, parameters_schema={"type": "object", "properties": fields})
+    )
+    make_agent([asks(REFUND, order_id="7"), reply("done")], fetcher, gate=Watching())[0].run(
+        "refund"
+    )
+    assert seen == [amount]
+
+
 @pytest.mark.parametrize("where", ELSEWHERE)
 def test_a_tool_from_elsewhere_taints_the_run(where: dict[str, Any]) -> None:
     fetcher = FakeFetcher(lookup(**where))

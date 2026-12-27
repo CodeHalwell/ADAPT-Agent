@@ -227,6 +227,25 @@ def test_the_planned_arguments_are_those_the_gate_passed() -> None:
     assert result.planned[0].arguments == {"order_id": "8"}
 
 
+@pytest.mark.parametrize(("options", "kind"), [({}, "allowed"), ({"deferred": True}, "deferred")])
+def test_the_planned_arguments_include_the_defaults(options: dict[str, Any], kind: str) -> None:
+    @tool(**options)
+    def pay(order_id: str, amount: float = 100.0) -> str:
+        """Pay for an order."""
+        raise AssertionError("not in a dry run")
+
+    for approve, listed in ((None, kind), (True, "approval")):
+        policy = ToolPolicy(require_approval=["pay"] if approve else [])
+        agent = Agent(
+            model=ScriptedProvider([tool_calls(("pay", {"order_id": "7"})), reply("x")]),
+            tools=[pay],
+            gate=GovernanceGate(tool_policy=policy),
+            approve=approve,
+        )
+        (planned,) = agent.run("Pay", dry_run=True).planned
+        assert (planned.kind, planned.arguments) == (listed, {"order_id": "7", "amount": 100.0})
+
+
 def test_instructions_providers_and_read_only_tools_can_see_it_is_a_dry_run() -> None:
     seen: dict[str, bool] = {}
 

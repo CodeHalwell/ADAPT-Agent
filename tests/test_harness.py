@@ -582,6 +582,224 @@ def test_an_async_approver_sees_the_decision_and_the_call() -> None:
     assert seen == [("act", {"target": "x"})] and spy.calls
 
 
+# -- the loop: the arguments a call leaves out ------------------------------------------
+
+
+def shown_to_approver(tool: Tool, arguments: dict[str, Any]) -> Any:
+    """What an approver sees of one call to ``tool``."""
+    seen: list[Any] = []
+    model = ScriptedProvider([tool_calls((tool.name, arguments)), reply("ok")])
+    gate = GovernanceGate(tool_policy=ToolPolicy(require_approval=[tool.name]))
+    Agent(
+        model=model, tools=[tool], gate=gate, approve=lambda _, call: seen.append(call.arguments)
+    ).run("go")
+    (arguments,) = seen
+    return arguments
+
+
+def test_an_approver_sees_the_defaults_a_call_leaves_out() -> None:
+    """It was shown an order and asked to say yes; the tool then paid 100."""
+    seen: list[Any] = []
+    paid: list[Any] = []
+
+    @tool(needs_approval=True)
+    def pay(order_id: str, amount: float = 100.0, note: str = None) -> str:  # type: ignore[assignment]
+        """Pay for an order."""
+        paid.append((order_id, amount, note))
+        return "paid"
+
+    def approve(decision: Any, call: ToolUseBlock) -> bool:
+        seen.append(call.arguments)
+        return True
+
+    agent, model = make_agent(
+        [tool_calls(("pay", {"order_id": "7"})), reply("ok")], tools=[pay], approve=approve
+    )
+    result = agent.run("go")
+    assert seen == [{"order_id": "7", "amount": 100.0, "note": None}] and paid == [
+        ("7", 100.0, None)
+    ]
+    # The record and the conversation keep the call as the model made it.
+    assert [call.arguments for call in result.trajectory.tool_calls] == [{"order_id": "7"}]
+    assert model.requests[1].messages[1].tool_calls[0].arguments == {"order_id": "7"}
+
+
+@pytest.mark.parametrize("arguments", [{"service": "api"}, {"service": "api", "env": "production"}])
+@pytest.mark.parametrize(
+    ("condition", "blocks"),
+    [
+        ("tool['arguments']['env'] == 'production'", True),
+        ("tool['arguments']['env'] in ['production', 'staging']", True),
+        ("tool['arguments']['env'] == 'test'", False),
+        ("tool['arguments']['replicas'] > 2", True),
+        ("tool['arguments']['replicas'] > 50", False),  # and not refused for want of a number
+    ],
+)
+def test_a_rule_reads_the_default_of_an_argument_left_out(
+    condition: str, blocks: bool, arguments: dict[str, Any]
+) -> None:
+    ran: list[str] = []
+
+    @tool
+    def deploy(service: str, env: str = "production", replicas: int = 3) -> str:
+        """Deploy a service."""
+        ran.append(env)
+        return "deployed"
+
+    enforcer = PolicyEnforcer()
+    enforcer.add_rule("limit", "A limit", condition, action="block")
+    agent, _ = make_agent(
+        [tool_calls(("deploy", arguments)), reply("ok")],
+        tools=[deploy],
+        gate=GovernanceGate(policy_enforcer=enforcer),
+    )
+    assert bool(agent.run("go").blocked) is blocks
+    assert ran == ([] if blocks else ["production"])
+
+
+def test_a_rule_reads_the_defaults_of_the_calls_before_it() -> None:
+    """A limit on what a run spends in all has to count what each call spent."""
+
+    class Allowance(GovernanceGate):
+        def check_tool_call(
+            self, tool_name: str, arguments: Any = None, *, state: Any = None
+        ) -> Any:
+            spent = sum(call["arguments"].get("amount", 0) for call in state["tool_calls"])
+            if spent + arguments["amount"] > 250:
+                return self._decision("block", tool_name, ["allowance"])
+            return super().check_tool_call(tool_name, arguments, state=state)
+
+    @tool(parallel_safe=True)
+    def pay(order_id: str, amount: float = 100.0) -> str:
+        """Pay for an order."""
+        return "paid"
+
+    calls = [("pay", {"order_id": str(n)}) for n in range(4)]
+    one_by_one = [*(tool_calls(call) for call in calls), reply("ok")]
+    for script in (one_by_one, [tool_calls(*calls), reply("ok")]):
+        agent, _ = make_agent(script, tools=[pay], gate=Allowance())
+        outcomes = [v.outcome for v in agent.run("go").decisions if v.phase == "call"]
+        assert outcomes == ["allow", "allow", "block", "block"]
+
+
+@dataclasses.dataclass
+class Line:
+    sku: str
+    quantity: int = 100
+    to: list[str] = dataclasses.field(default_factory=lambda: ["all"])
+    key: str = dataclasses.field(default="hush", repr=False)
+
+
+class Basket:
+    """Stands in for a Pydantic model, whose own fields may have defaults."""
+
+    def __init__(self, sku: str, quantity: int):
+        self.sku, self.quantity = sku, quantity
+
+    @classmethod
+    def model_json_schema(cls) -> dict[str, Any]:
+        fields = {"sku": {"type": "string"}, "Quantity": {"type": "integer", "default": 100}}
+        return {"type": "object", "properties": fields, "required": ["sku"]}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Basket:
+        return cls(value["sku"], value.get("Quantity", 100))
+
+    def model_dump(self, mode: str = "python", by_alias: bool = False) -> dict[str, Any]:
+        return {"sku": self.sku, "Quantity" if by_alias else "quantity": self.quantity}
+
+
+@pytest.mark.parametrize(
+    ("hint", "written", "seen"),
+    [
+        (Line, {"sku": "a"}, {"sku": "a", "quantity": 100, "to": ["all"]}),
+        (Line, {"sku": "a", "quantity": 1}, {"sku": "a", "quantity": 1, "to": ["all"]}),
+        (Line | None, {"sku": "a"}, {"sku": "a", "quantity": 100, "to": ["all"]}),
+        (Basket, {"sku": "a"}, {"sku": "a", "Quantity": 100}),
+        (Basket, {"sku": "a", "Quantity": 1}, {"sku": "a", "Quantity": 1}),
+        (
+            list[Line],
+            [{"sku": "a", "to": []}, {"sku": "b", "quantity": 1}],
+            [
+                {"sku": "a", "to": [], "quantity": 100},
+                {"sku": "b", "quantity": 1, "to": ["all"]},
+            ],
+        ),
+        (dict[str, Basket], {"x": {"sku": "a"}}, {"x": {"sku": "a", "Quantity": 100}}),
+        (dict, {"sku": "a", "note": None}, {"sku": "a", "note": None}),
+        (list[int], [1, 2], [1, 2]),
+    ],
+)
+def test_an_approver_sees_the_defaults_inside_an_argument(
+    hint: Any, written: Any, seen: Any
+) -> None:
+    def buy(order: hint) -> str:  # type: ignore[valid-type]
+        """Buy something."""
+        return "bought"
+
+    buy.__annotations__ = {"order": hint, "return": str}
+    assert shown_to_approver(tool(buy), {"order": written}) == {"order": seen}
+
+
+def test_a_null_the_default_stands_in_for_is_shown_as_the_default() -> None:
+    @tool(strict=True)
+    def pay(order_id: str, amount: float = 100.0, note: str | None = "none given") -> str:
+        """Pay for an order."""
+        return "paid"
+
+    written = {"order_id": "7", "amount": None, "note": None}
+    assert shown_to_approver(pay, written) == {"order_id": "7", "amount": 100.0, "note": None}
+
+
+def test_a_default_that_may_be_a_secret_or_is_only_an_object_is_not_shown() -> None:
+    """An approver, a checkpoint and an ``ask`` model all get what is shown."""
+
+    @tool
+    def call(
+        url: str,
+        api_key: str = "0123456789",
+        db_password: str = "hunter2",
+        login: str = "sk-0123456789abcdef",
+        database: str = "postgres://me:hunter2@db/shop",
+        headers: dict = {"Authorization": "Bearer 0123456789", "Accept": "json"},  # noqa: B006
+        client: Any = object(),  # noqa: B008
+        page_token: str = "",
+        max_tokens: int = 5,
+    ) -> str:
+        """Call a service."""
+        return "called"
+
+    assert shown_to_approver(call, {"url": "x"}) == {
+        "url": "x",
+        "headers": {"Accept": "json"},
+        "page_token": "",
+        "max_tokens": 5,
+    }
+    assert shown_to_approver(call, {"url": "x", "api_key": "mine"})["api_key"] == "mine"
+
+
+@pytest.mark.parametrize(("foreign", "seen"), [(False, {"amount": 100}), (True, {})])
+def test_a_schemas_own_default_is_shown_unless_someone_else_wrote_it(
+    foreign: bool, seen: Any
+) -> None:
+    def pay(**arguments: Any) -> str:
+        return "paid"
+
+    fields = {"order_id": {"type": "string"}, "amount": {"type": "number", "default": 100}}
+    schema = {"type": "object", "properties": fields}
+    made = Tool(pay, "pay", "Pay for an order.", schema, foreign_schema=foreign)
+    assert shown_to_approver(made, {"order_id": "7"}) == {"order_id": "7", **seen}
+
+
+def test_a_default_the_model_is_not_told_of_is_not_shown() -> None:
+    def pay(order_id: str, ledger: str = "main") -> str:
+        return "paid"
+
+    schema = {"type": "object", "properties": {"order_id": {"type": "string"}}}
+    made = Tool(pay, "pay", "Pay for an order.", schema)
+    assert shown_to_approver(made, {"order_id": "7"}) == {"order_id": "7"}
+
+
 class SecretGate(GovernanceGate):
     """Withholds any tool result that mentions a secret."""
 

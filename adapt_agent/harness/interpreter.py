@@ -71,6 +71,7 @@ from adapt_agent.harness.tools import (
     ToolDefinitionError,
     ToolFailed,
     as_tool,
+    hidden,
     render_result,
     resolve,
     signature_params,
@@ -359,7 +360,8 @@ class Sandbox:
     def __init__(self, source: CodeInterpreter, pool: Any, *, restarted: bool):
         self._monty = sdk()
         self._pool = pool
-        self._functions = source.functions
+        #: The tools its code can call, by the name the code calls each by.
+        self.functions = source.functions
         self._limit = source.max_output_chars
         self._limits = {
             "max_feed_duration_secs": float(source.max_seconds),
@@ -427,7 +429,7 @@ class Sandbox:
         """Answer what the code is waiting for, and run it on to the next such place."""
         if isinstance(state, self._monty.AsyncNameLookupSnapshot):
             name = state.variable_name
-            if name in self._functions:
+            if name in self.functions:
                 return await state.resume(value=reference(name))
             return await state.resume()  # a NameError
         if state.is_os_function:
@@ -441,7 +443,7 @@ class Sandbox:
     async def _answer(self, state: Any, call: Caller) -> dict[str, Any]:
         """What a call the code makes comes to: a value, or an error to raise in the code."""
         name = state.function_name
-        tool = self._functions.get(name)
+        tool = self.functions.get(name)
         if tool is None:
             return raising("NameError", f"name {name!r} is not defined")
         try:
@@ -624,7 +626,7 @@ def stub(tool: Tool) -> str:
     listed: list[str] = []
     notes: list[str] = []
     for name, field in (schema.get("properties") or {}).items():
-        default = "" if name in required else f" = {default_text(defaults.get(name, ...))}"
+        default = "" if name in required else f" = {default_text(name, defaults.get(name, ...))}"
         listed.append(f"{name}: {hint(field, schema)}{default}")
         if isinstance(field, Mapping) and field.get("description"):
             notes.append(f"{name}: {field['description']}")
@@ -637,9 +639,10 @@ def stub(tool: Tool) -> str:
     return f"def {tool.name}({', '.join(listed)}){arrow}:\n{body}"
 
 
-def default_text(default: Any) -> str:
+def default_text(name: str, default: Any) -> str:
+    """``default`` as the signature shows it; not one that looks like a secret."""
     simple = default is None or isinstance(default, (str, int, float))
-    return repr(default) if simple else "..."
+    return repr(default) if simple and not hidden(name, default) else "..."
 
 
 def return_hint(fn: Callable[..., Any]) -> str | None:

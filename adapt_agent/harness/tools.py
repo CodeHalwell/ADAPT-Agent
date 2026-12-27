@@ -61,6 +61,7 @@ from typing import (
 from adapt_agent._threads import on_worker_thread
 from adapt_agent.core.messages import ToolSpec
 from adapt_agent.harness.run_context import RunContext, is_run_context
+from adapt_agent.observability import redact_secrets
 from adapt_agent.optimization.worlds import in_world
 from adapt_agent.security._deadline import ScanDeadlineExceeded, check_deadline, scan_deadline
 
@@ -74,6 +75,17 @@ _MAX_ERRORS = 8
 
 #: Seconds one check of a value against a schema may take (see :func:`validate`).
 _CHECK_SECONDS = 1.0
+
+#: How the name of something secret ends, and a password written into a URL (see :func:`shown`).
+_SECRET_NAME = re.compile(
+    r"((api|access|private|secret|auth)_?key|secret|token|password|passwd|passphrase"
+    r"|credentials?|authorization)$",
+    re.IGNORECASE,
+)
+_URL_PASSWORD = re.compile(r"://[^/\s@]*:[^/\s@]+@")
+
+#: What the text of an object with no form of its own holds: ``<Client object at 0x7f...>``.
+_ADDRESS = re.compile(r" at 0x[0-9A-Fa-f]+")
 
 _UNION_TYPES: tuple[Any, ...] = (Union, types.UnionType)
 
@@ -292,6 +304,28 @@ class Tool:
             except Exception as exc:  # noqa: BLE001 - reported to the model, not raised
                 return None, [f"{key}: {short_error(exc)}"]
         return kwargs, []
+
+    def with_defaults(
+        self, arguments: Mapping[str, Any], kwargs: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """``arguments`` with the default of each one left out, as JSON data:
+        what the tool will run with, for the gate to check and a person to see.
+
+        ``kwargs`` is what :meth:`prepare` made of them. A default is the
+        function's own, or for a function that is not here to ask (one in a
+        dotfetch registry, say), the one the schema gives; a schema someone
+        else wrote is not taken at its word. Fields left out of a dataclass or
+        a Pydantic model are filled in too. A default that looks like a secret,
+        and an object JSON has no form for, are left out.
+        """
+        listed = self.input_schema.get("properties") or {}
+        own = {
+            key: param.default
+            for key, param in self._params.items()
+            if key in listed and param.default is not inspect.Parameter.empty
+        }
+        schema = {} if self.foreign_schema else self.input_schema
+        return dict(filled(arguments, {**own, **kwargs}, schema))
 
     async def ainvoke(
         self, kwargs: Mapping[str, Any], context: RunContext[Any] | None = None
@@ -1226,6 +1260,69 @@ def field_has_default(field: dataclasses.Field[Any]) -> bool:
     return (
         field.default is not dataclasses.MISSING or field.default_factory is not dataclasses.MISSING
     )
+
+
+# -- filling in defaults ----------------------------------------------------------
+
+
+def filled(written: Any, made: Any, schema: Any) -> Any:
+    """``written``, arguments as JSON data, with a value for each field left out.
+
+    ``made`` is what they were converted to, so it holds the defaults that
+    apply. Where it has none, ``schema``'s own ``default`` is used. ``null``
+    for a field whose default stood in for it counts as left out.
+    """
+    made = fields_of(made)
+    schema = schema if isinstance(schema, Mapping) else {}
+    if isinstance(written, list) and isinstance(made, (list, tuple)) and len(written) == len(made):
+        return [filled(w, m, schema.get("items")) for w, m in zip(written, made, strict=True)]
+    if not isinstance(written, Mapping) or not isinstance(made, Mapping):
+        return written
+    listed = schema.get("properties")
+    listed = listed if isinstance(listed, Mapping) else {}
+    given = {key: filled(item, made.get(key), listed.get(key)) for key, item in written.items()}
+    stated = {
+        key: item["default"]
+        for key, item in listed.items()
+        if isinstance(item, Mapping) and "default" in item
+    }
+    left_out = {key: item for key, item in {**stated, **made}.items() if written.get(key) is None}
+    return {**given, **shown(to_jsonable(left_out))}
+
+
+def fields_of(value: Any) -> Any:
+    """The fields of a dataclass or a Pydantic model, by the names its schema
+    gives them; any other value as it is."""
+    if isinstance(value, type):
+        return value
+    if dataclasses.is_dataclass(value):
+        fields = (field for field in dataclasses.fields(value) if field.init and field.repr)
+        return {field.name: getattr(value, field.name) for field in fields}
+    dump = getattr(value, "model_dump", None)
+    if not callable(dump):
+        return value
+    try:
+        return dump(mode="json", by_alias=True)
+    except Exception:  # noqa: BLE001 - a field with no JSON form: nothing to show
+        return None
+
+
+def shown(data: Any) -> Any:
+    """``data``, defaults as JSON data, without what looks like a secret, by
+    its name or its form, and objects that have only an address to show."""
+    if isinstance(data, list):
+        return [shown(item) for item in data]
+    if not isinstance(data, dict):
+        return data
+    return {key: shown(item) for key, item in data.items() if not hidden(key, item)}
+
+
+def hidden(name: str, value: Any) -> bool:
+    """Whether :func:`shown` leaves out ``value``, kept under ``name``."""
+    if not isinstance(value, str) or not value:
+        return False
+    named = _SECRET_NAME.search(name) or _URL_PASSWORD.search(value) or _ADDRESS.search(value)
+    return named is not None or redact_secrets(value) != value
 
 
 def is_async_callable(fn: Any) -> bool:
