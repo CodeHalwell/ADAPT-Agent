@@ -7,38 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **A plain function could hang an agent's run for ever.** On Python 3.11 and 3.12 a
-  tool that raised `StopIteration`, as `next()` on nothing does, never came back. Nor
-  did an approver, a model, a detector's classifier or an `around_*` hook that is a
-  plain function. The call now fails with a `RuntimeError`, as it does in an `async`
-  function.
-- A plain tool that waited for a cancelled job in a pool
-  (`concurrent.futures.CancelledError`) cancelled the agent's whole run. Now only that
-  call fails.
-- **Only a judge's last grading counted.** With `samples=3` the report showed a third of
-  the judge's tokens and cost, and a metric that grades twice showed half. `max_cost`,
-  `max_tokens` and a `judge_cost` constraint use those numbers, so a search could spend
-  three times its budget. All of them are now counted: expect a higher `judge_cost_usd`
-  for the same work, and a search with a budget to stop sooner.
-
-### Security
-
-- **An API key could be printed in full.** A key read from a file often ends in a line
-  break. No request can carry one, and the error that says so quotes the key. With
-  Mistral, Cohere or Hugging Face as the judge, `adapt evaluate` printed it, logged it
-  and wrote it into the JSON and JUnit reports. White space around a key is now
-  dropped, for every provider, so such a key works. If a request is refused because of
-  its header for any other reason, the error says so without quoting it. That also
-  covers clients of your own, in a judge, a metric or the agent under test. If a report
-  or a log of yours holds a key, replace the key.
-
 ## [0.13.0] - 2026-12-27
 
 **Upgrading from 0.12.0:** if you do not use the `tinker` extra, there is nothing to
 change. If you do, install it again (`pip install -U "adapt-agent[tinker]"`) and pass
-renderers as shown below.
+renderers as shown below. If you read an API key from a file, read *Security*: a report
+or a log of yours may hold it. If a judge of yours grades a row more than once, expect
+its reported cost to go up, as all of it is now counted.
 
 ### Changed
 
@@ -70,9 +45,33 @@ renderers as shown below.
 
 ### Fixed
 
+- **A plain function could hang an agent's run for ever.** On Python 3.11 and 3.12 a
+  tool that raised `StopIteration`, as `next()` on nothing does, never came back. Nor
+  did an approver, a model, a detector's classifier or an `around_*` hook that is a
+  plain function. The call now fails with a `RuntimeError`, as it does in an `async`
+  function.
+- A plain tool that waited for a cancelled job in a pool
+  (`concurrent.futures.CancelledError`) cancelled the agent's whole run. Now only that
+  call fails.
+- **Only a judge's last grading counted.** With `samples=3` the report showed a third of
+  the judge's tokens and cost, and a metric that grades twice showed half. `max_cost`,
+  `max_tokens` and a `judge_cost` constraint use those numbers, so a search could spend
+  three times its budget. All of them are now counted: expect a higher `judge_cost_usd`
+  for the same work, and a search with a budget to stop sooner.
 - **A tool result tells a model on Tinker which tool it is from.** The name was left
   out, so GPT-OSS read every result as coming from `functions.unknown`, and Kimi as
   coming from `tool`.
+
+### Security
+
+- **An API key could be printed in full.** A key read from a file often ends in a line
+  break. No request can carry one, and the error that says so quotes the key. With
+  Mistral, Cohere or Hugging Face as the judge, `adapt evaluate` printed it, logged it
+  and wrote it into the JSON and JUnit reports. White space around a key is now
+  dropped, for every provider, so such a key works. If a request is refused because of
+  its header for any other reason, the error says so without quoting it. That also
+  covers clients of your own, in a judge, a metric or the agent under test. If a report
+  or a log of yours holds a key, replace the key.
 
 ## [0.12.0] - 2026-12-25
 
