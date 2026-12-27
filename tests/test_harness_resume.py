@@ -7,6 +7,7 @@ import asyncio
 import copy
 import dataclasses
 import importlib.util
+import itertools
 import json
 import logging
 import os
@@ -635,6 +636,63 @@ def test_a_resumed_runs_rules_see_the_defaults_of_the_calls_before_the_pause() -
     agent.resume(shown_and_kept(paused), decisions={"b": True})
     before = [{"order_id": "1", "amount": 100.0}]
     assert seen == [[], before, before]
+
+
+def test_a_checkpoint_keeps_the_defaults_each_call_ran_with() -> None:
+    """One made afresh for each call is not the same if it is made again on resume."""
+    made, seen = itertools.count(1), []
+
+    @dataclasses.dataclass
+    class Ticket:
+        number: int = dataclasses.field(default_factory=lambda: next(made))
+
+    class Watching(GovernanceGate):
+        def check_tool_call(
+            self, tool_name: str, arguments: Any = None, *, state: Any = None
+        ) -> Any:
+            seen.append([call["arguments"] for call in state["tool_calls"]])
+            return super().check_tool_call(tool_name, arguments, state=state)
+
+    def book(ticket: Ticket) -> int:  # type: ignore[valid-type]
+        """Book a seat."""
+        return ticket.number  # type: ignore[attr-defined]
+
+    def look(at: str) -> str:
+        """Look at a seat."""
+        return "free"
+
+    book.__annotations__ = {"ticket": Ticket, "return": int}
+    first = tool_calls(
+        call_tool("book", {"ticket": {}}, id="a"),
+        call_tool("look", {"at": "1"}, id="b"),
+        call_tool("pay", {"order_id": "1"}, id="c"),
+    )
+    options: dict[str, Any] = {
+        "tools": [book, tool(pay), look],
+        "approve": DEFER,
+        "gate": Watching(tool_policy=ToolPolicy(require_approval=["pay"])),
+    }
+    paused = Agent(model=ScriptedProvider([first]), **options).run("Book, then pay")
+    record = shown_and_kept(paused)
+    kept = record["trajectory"]["tool_calls"]
+    assert [call.get("shown") for call in kept] == [
+        {"ticket": {"number": 1}},
+        None,  # it has no default to fill in
+        {"order_id": "1", "amount": 100.0},
+    ]
+    seen.clear()
+    again = tool_calls(call_tool("look", {"at": "2"}, id="d"))
+    done = Agent(model=ScriptedProvider([again, reply("ok")]), **options).resume(
+        record, decisions={"c": True}
+    )
+    before = [{"ticket": {"number": 1}}, {"at": "1"}]
+    assert seen == [before, [*before, {"order_id": "1", "amount": 100.0}]]
+    assert done.trajectory.tool_calls[0].arguments == {"ticket": {}}  # as the model made it
+    assert next(made) == 2
+
+    kept[0]["shown"] = ["1"]
+    with pytest.raises(ValueError, match="shown arguments must be a mapping"):
+        Agent(model=ScriptedProvider([]), **options).resume(record, decisions={"c": True})
 
 
 # -- deferred tools -----------------------------------------------------------------------

@@ -226,11 +226,12 @@ use. This covers the fields of a dataclass or a Pydantic model, and the earlier
 calls in `state`. The history, the trajectory and a stream keep the call as the
 model made it.
 
-Two kinds of default are not shown: one that looks like a secret, by its name
-(`api_key`, `token`, `password`) or its form, and an object that JSON has no form
-for. No such list is complete, so take a key from the run's
-[dependencies](#dependencies-and-the-run-context) and not from a default. For a
-tool on someone else's server, an MCP server's say, the gate sees what is sent.
+Three kinds of default are not shown: one that looks like a secret, by its name
+(`api_key`, `token`, `password`) or its form; a field declared with `repr=False`;
+and an object that JSON has no form for. No such list is complete, so take a key
+from the run's [dependencies](#dependencies-and-the-run-context) and not from a
+default. For a tool on someone else's server, an MCP server's say, the gate sees
+what is sent.
 
 **Policy rules see the run.** `check_tool_call` receives the run state as
 `state`: `agent_id`, `turn`, `messages`, `tool_calls` and `tool_call_count`,

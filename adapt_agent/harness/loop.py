@@ -839,8 +839,8 @@ class _Run:
         self._pending: list[ToolCall] = []
         # The calls made so far by the code an interpreter is running, and whether each ran.
         self._from_code: list[tuple[ToolCall, bool]] = []
-        # The arguments a rule is shown of each earlier call, by id(entry) (see _rule_arguments).
-        self._shown_as: dict[int, tuple[ToolCall, Mapping[str, Any]]] = {}
+        # The arguments the gate saw of each call, by id(): the call's as it runs, and its entry's.
+        self._seen: dict[int, tuple[ToolUseBlock | ToolCall, Mapping[str, Any]]] = {}
         self._batch_failed = False
         # Each verdict's place in a concurrent group (ids can repeat, or be empty), to sort them.
         self._places: dict[int, int] = {}
@@ -2242,7 +2242,20 @@ class _Run:
         interpreter's is marked as one, so that a check can tell it apart from
         the calls its code made."""
         kind = CODE_CALL if isinstance(self.tools.get(call.name), CodeTool) else None
-        return ToolCall(call.name, dict(call.arguments), value, call.id, kind)
+        return self._recorded(call, value, kind)
+
+    def _recorded(self, call: ToolUseBlock, value: Any, kind: str | None = None) -> ToolCall:
+        """An entry for ``call``, which a rule about earlier calls is shown
+        with the arguments the gate saw."""
+        entry = ToolCall(call.name, dict(call.arguments), value, call.id, kind)
+        if id(call) in self._seen:
+            self._saw(entry, self._seen[id(call)][1])
+        return entry
+
+    def _saw(self, call: ToolUseBlock | ToolCall, arguments: Mapping[str, Any]) -> None:
+        """Keep the arguments the gate saw of ``call``. A default can be made
+        afresh for each call, so they cannot be worked out again later."""
+        self._seen[id(call)] = (call, arguments)
 
     def _put_call(self, entry: ToolCall, slot: int | None) -> int:
         """Put ``entry`` in the trajectory, at ``slot`` held for it or at the
@@ -2665,15 +2678,11 @@ class _Run:
         except asyncio.CancelledError:
             begun = self._begun_as(call)
             text = _NOT_RUN if begun is None else _UNFINISHED
-            arguments = dict((begun or call).arguments)
-            entry = ToolCall(
-                call.name, arguments, text.format(tool=call.name, why=_CUT_OFF), call.id
-            )
+            entry = self._recorded(begun or call, text.format(tool=call.name, why=_CUT_OFF))
             self._from_code.append((entry, begun is not None))
             raise
         block, value, ran, did_run = outcome
-        entry = ToolCall(ran.name, dict(ran.arguments), value, ran.id)
-        self._from_code.append((entry, did_run))
+        self._from_code.append((self._recorded(ran, value), did_run))
         self._emit_finished(outcome)
         if block.is_error or len(self.planned) > planned:  # a planned call has no value
             raise ToolFailed(block.content)
@@ -2901,6 +2910,7 @@ class _Run:
         ``ask`` questions spent the last of the budget is not run, and nobody
         is asked to approve it."""
         seen = dataclasses.replace(call, arguments=tool.with_defaults(call.arguments, kwargs))
+        self._saw(call, seen.arguments)
         # This call is not pending yet, so every pending call counts.
         decision = await self._verdict(seen, tool, self._state(self.turns, self.messages), span)
         if not decision.blocked and self._budget_reached():
@@ -3139,6 +3149,8 @@ class _Run:
         self.messages = list(state.messages)
         self._kept = state.kept
         self.calls = list(state.calls)
+        for place, arguments in state.shown.items():
+            self._saw(self.calls[place], arguments)
         self._unran = set(state.unran)
         self.decisions = list(state.decisions)
         self.turns = state.turns
@@ -3200,6 +3212,7 @@ class _Run:
                 messages=list(self.messages if paused is None else self.messages[:-1]),
                 kept=self._kept,
                 calls=list(self.calls),
+                shown={place: self._rule_arguments(made) for place, made in enumerate(self.calls)},
                 unran=set(self._unran),
                 decisions=list(self.decisions),
                 turns=self.turns,
@@ -3318,7 +3331,13 @@ class _Run:
                 self._record(GateVerdict("call", call.id, decision, False), place)
             return self._error(call, _NO_ID.format(tool=call.name), ran=False)
         self._waiting_ids.add(call.id)
-        return Waiting(copy.deepcopy(call), kind, decision, shown=to_jsonable(seen.arguments))
+        return Waiting(self._held(call), kind, decision, shown=to_jsonable(seen.arguments))
+
+    def _held(self, call: ToolUseBlock) -> ToolUseBlock:
+        """A copy of ``call``, which the gate has checked, to hold until the run is resumed."""
+        held = copy.deepcopy(call)
+        self._saw(held, self._seen[id(call)][1])
+        return held
 
     def _hold(self, call: ToolUseBlock, below: Checkpoint) -> _Outcome | Waiting:
         """``call``, an agent tool's, waits for its sub-agent's paused run,
@@ -3333,7 +3352,7 @@ class _Run:
         if not call.id or call.id in self._waiting_ids:
             return self._error(call, _NO_ID_BELOW.format(tool=call.name), ran=True)
         self._waiting_ids.add(call.id)
-        return Waiting(copy.deepcopy(call), NESTED, None, below=below)
+        return Waiting(self._held(call), NESTED, None, below=below)
 
     def _defer(
         self, call: ToolUseBlock, seen: ToolUseBlock, decision: ToolDecision, place: int | None
@@ -3470,6 +3489,7 @@ class _Run:
                 return self._unknown(call)
             # Its held entry in the trajectory: not a call handled before it.
             held = self.calls[waiting.slot]
+            self._saw(call, self._rule_arguments(held))
             if waiting.kind == DEFERRED:
                 return await self._finish(call, tool, self._given[call.id], span, held)
             if waiting.kind == NESTED:
@@ -3500,6 +3520,7 @@ class _Run:
         call, seen, kwargs, problems = as_shown(waiting, tool)
         if kwargs is None:
             return self._invalid(call, problems)
+        self._saw(call, seen.arguments)
         self._approvals[id(call)] = call
         state = self._state(self.turns, self.messages, held)
         # A person has just approved it, so no Ask is put again.
@@ -3679,21 +3700,8 @@ class _Run:
     def _rule_arguments(self, made: ToolCall) -> Mapping[str, Any]:
         """The arguments of ``made``, a call handled earlier, as the gate saw
         them: the record holds the model's own, without the defaults."""
-        known = self._shown_as.get(id(made))
-        if known is None:
-            tool = self._tool_called(made.name)
-            kwargs = None if tool is None else tool.prepare(made.arguments)[0]
-            arguments: Mapping[str, Any] = made.arguments
-            if tool is not None and kwargs is not None:
-                arguments = tool.with_defaults(made.arguments, kwargs)
-            known = self._shown_as[id(made)] = (made, arguments)
-        return known[1]
-
-    def _tool_called(self, name: str) -> Tool | None:
-        """The tool ``name``: one the model is offered, or one an
-        interpreter's code can call."""
-        within = (t.sandbox.functions for t in self.tools.values() if isinstance(t, CodeTool))
-        return self.tools.get(name) or next((f[name] for f in within if name in f), None)
+        _, arguments = self._seen.get(id(made), (made, made.arguments))
+        return arguments
 
     def _remaining(self) -> float | None:
         if self.deadline is None:

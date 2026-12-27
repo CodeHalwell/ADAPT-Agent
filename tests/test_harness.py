@@ -12,6 +12,7 @@ import asyncio
 import copy
 import dataclasses
 import enum
+import itertools
 import json
 import time
 from typing import Annotated, Any, Literal, Optional, TypedDict
@@ -682,12 +683,58 @@ def test_a_rule_reads_the_defaults_of_the_calls_before_it() -> None:
         assert outcomes == ["allow", "allow", "block", "block"]
 
 
+def test_a_rule_is_shown_the_default_an_earlier_call_ran_with() -> None:
+    """One made afresh for each call cannot be worked out again, and is not made again."""
+    made, ran, seen = itertools.count(1), [], []
+
+    @dataclasses.dataclass
+    class Ticket:
+        number: int = dataclasses.field(default_factory=lambda: next(made))
+
+    class Watching(GovernanceGate):
+        def check_tool_call(
+            self, tool_name: str, arguments: Any = None, *, state: Any = None
+        ) -> Any:
+            before = [call["arguments"]["ticket"]["number"] for call in state["tool_calls"]]
+            seen.append((before, arguments["ticket"]["number"]))
+            return super().check_tool_call(tool_name, arguments, state=state)
+
+    def book(ticket: Ticket) -> str:  # type: ignore[valid-type]
+        """Book a seat."""
+        ran.append(ticket.number)  # type: ignore[attr-defined]
+        return "booked"
+
+    book.__annotations__ = {"ticket": Ticket, "return": str}
+    calls = [("book", {"ticket": {}})] * 3
+    one_by_one = [*(tool_calls(call) for call in calls), reply("ok")]
+    for script in (one_by_one, [tool_calls(*calls), reply("ok")]):
+        agent, _ = make_agent(script, tools=[tool(book, parallel_safe=True)], gate=Watching())
+        agent.run("go")
+    assert seen == [([], 1), ([1], 2), ([1, 2], 3), ([], 4), ([4], 5), ([4, 5], 6)]
+    assert sorted(ran) == [1, 2, 3, 4, 5, 6]
+
+
 @dataclasses.dataclass
 class Line:
     sku: str
     quantity: int = 100
     to: list[str] = dataclasses.field(default_factory=lambda: ["all"])
     key: str = dataclasses.field(default="hush", repr=False)
+
+
+@dataclasses.dataclass
+class Parcel:
+    line: Line = dataclasses.field(default_factory=lambda: Line("a"))
+    others: list[Line] = dataclasses.field(default_factory=lambda: [Line("b", 2)])
+    pin: str = dataclasses.field(default="1234", repr=False)
+    label: str = dataclasses.field(default="made later", init=False)
+
+
+#: What is shown of a parcel with nothing in it given: no key, no pin and no label.
+PARCEL = {
+    "line": {"sku": "a", "quantity": 100, "to": ["all"]},
+    "others": [{"sku": "b", "quantity": 2, "to": ["all"]}],
+}
 
 
 class Basket:
@@ -725,6 +772,8 @@ class Basket:
                 {"sku": "b", "quantity": 1, "to": ["all"]},
             ],
         ),
+        (Parcel, {}, PARCEL),
+        (Parcel, {"line": {"sku": "z"}}, {**PARCEL, "line": {**PARCEL["line"], "sku": "z"}}),
         (dict[str, Basket], {"x": {"sku": "a"}}, {"x": {"sku": "a", "Quantity": 100}}),
         (dict, {"sku": "a", "note": None}, {"sku": "a", "note": None}),
         (list[int], [1, 2], [1, 2]),
@@ -739,6 +788,44 @@ def test_an_approver_sees_the_defaults_inside_an_argument(
 
     buy.__annotations__ = {"order": hint, "return": str}
     assert shown_to_approver(tool(buy), {"order": written}) == {"order": seen}
+
+
+def test_a_field_kept_to_itself_is_not_shown_when_the_whole_argument_is_left_out() -> None:
+    @tool
+    def send(parcel: Parcel = Parcel()) -> str:  # noqa: B008
+        """Send a parcel."""
+        return "sent"
+
+    assert shown_to_approver(send, {}) == {"parcel": PARCEL}
+
+
+@pytest.mark.parametrize("written", [{}, {"login": {}}])
+@pytest.mark.parametrize("has_client", [False, True])
+def test_a_pydantic_models_own_fields_are_kept_back_too(written: Any, has_client: bool) -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Pin(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        digits: int = 4
+        code: str = pydantic.Field(default="1234", repr=False)
+
+    class Login(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        user: str = pydantic.Field(default="me", alias="User")
+        code: str = pydantic.Field(default="5678", alias="Code", repr=False)
+        word: Any = pydantic.SecretStr("hunter2")
+        pins: list[Any] = pydantic.Field(default_factory=lambda: [Pin(), Pin(digits=6)])
+        line: Any = pydantic.Field(default_factory=lambda: Line("a"))
+        # With a client in it, the model cannot be written as JSON in one go.
+        client: Any = pydantic.Field(default_factory=object if has_client else str)
+
+    def enter(login: Login = Login()) -> str:  # type: ignore[valid-type]  # noqa: B008
+        """Log in."""
+        return "in"
+
+    enter.__annotations__["login"] = Login
+    line = {"sku": "a", "quantity": 100, "to": ["all"]}
+    seen = {"User": "me", "pins": [{"digits": 4}, {"digits": 6}], "line": line}
+    empty = {} if has_client else {"client": ""}
+    assert shown_to_approver(tool(enter), written) == {"login": {**seen, **empty}}
 
 
 def test_a_null_the_default_stands_in_for_is_shown_as_the_default() -> None:
@@ -763,8 +850,12 @@ def test_a_default_that_may_be_a_secret_or_is_only_an_object_is_not_shown() -> N
         database: str = "postgres://me:hunter2@db/shop",
         headers: dict = {"Authorization": "Bearer 0123456789", "Accept": "json"},  # noqa: B006
         client: Any = object(),  # noqa: B008
+        clients: list = [object()],  # noqa: B006, B008
+        logins: list = ["me", "sk-0123456789abcdef"],  # noqa: B006
+        word: str = "**********",
         page_token: str = "",
         max_tokens: int = 5,
+        pattern: str = "*",
     ) -> str:
         """Call a service."""
         return "called"
@@ -774,6 +865,7 @@ def test_a_default_that_may_be_a_secret_or_is_only_an_object_is_not_shown() -> N
         "headers": {"Accept": "json"},
         "page_token": "",
         "max_tokens": 5,
+        "pattern": "*",
     }
     assert shown_to_approver(call, {"url": "x", "api_key": "mine"})["api_key"] == "mine"
 

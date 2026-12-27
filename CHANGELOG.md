@@ -42,8 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   amount was left out, and `'amount' not in tool['arguments']` is no longer true of an
   argument with a default.
 - A default that looks like a secret, by its name (`api_key`, `token`) or its form, is not
-  shown to any of them. The description of a `CodeInterpreter` printed such a default for
-  the model to read; it now shows `...` instead. Pass a key in `deps=`, not in a default.
+  shown to any of them, nor is a field declared with `repr=False`. The description of a
+  `CodeInterpreter` printed a default that looks like a secret for the model to read; it now
+  shows `...` instead. Pass a key in `deps=`, not in a default.
 
 ## [0.13.1] - 2026-12-27
 

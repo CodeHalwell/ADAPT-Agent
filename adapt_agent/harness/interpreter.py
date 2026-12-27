@@ -360,8 +360,7 @@ class Sandbox:
     def __init__(self, source: CodeInterpreter, pool: Any, *, restarted: bool):
         self._monty = sdk()
         self._pool = pool
-        #: The tools its code can call, by the name the code calls each by.
-        self.functions = source.functions
+        self._functions = source.functions
         self._limit = source.max_output_chars
         self._limits = {
             "max_feed_duration_secs": float(source.max_seconds),
@@ -429,7 +428,7 @@ class Sandbox:
         """Answer what the code is waiting for, and run it on to the next such place."""
         if isinstance(state, self._monty.AsyncNameLookupSnapshot):
             name = state.variable_name
-            if name in self.functions:
+            if name in self._functions:
                 return await state.resume(value=reference(name))
             return await state.resume()  # a NameError
         if state.is_os_function:
@@ -443,7 +442,7 @@ class Sandbox:
     async def _answer(self, state: Any, call: Caller) -> dict[str, Any]:
         """What a call the code makes comes to: a value, or an error to raise in the code."""
         name = state.function_name
-        tool = self.functions.get(name)
+        tool = self._functions.get(name)
         if tool is None:
             return raising("NameError", f"name {name!r} is not defined")
         try:

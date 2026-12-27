@@ -87,6 +87,9 @@ _URL_PASSWORD = re.compile(r"://[^/\s@]*:[^/\s@]+@")
 #: What the text of an object with no form of its own holds: ``<Client object at 0x7f...>``.
 _ADDRESS = re.compile(r" at 0x[0-9A-Fa-f]+")
 
+#: What Pydantic shows of a ``SecretStr``.
+_MASKED = "*" * 10
+
 _UNION_TYPES: tuple[Any, ...] = (Union, types.UnionType)
 
 _SEQUENCE_ORIGINS = (
@@ -316,7 +319,8 @@ class Tool:
         dotfetch registry, say), the one the schema gives; a schema someone
         else wrote is not taken at its word. Fields left out of a dataclass or
         a Pydantic model are filled in too. A default that looks like a secret,
-        and an object JSON has no form for, are left out.
+        a field declared with ``repr=False`` and an object JSON has no form for
+        are left out.
         """
         listed = self.input_schema.get("properties") or {}
         own = {
@@ -1269,10 +1273,10 @@ def filled(written: Any, made: Any, schema: Any) -> Any:
     """``written``, arguments as JSON data, with a value for each field left out.
 
     ``made`` is what they were converted to, so it holds the defaults that
-    apply. Where it has none, ``schema``'s own ``default`` is used. ``null``
-    for a field whose default stood in for it counts as left out.
+    apply. Where it is plain data and has none, ``schema``'s own ``default`` is
+    used. ``null`` for a field whose default stood in for it counts as left out.
     """
-    made = fields_of(made)
+    complete, made = bool(declared(made)), fields_of(made)
     schema = schema if isinstance(schema, Mapping) else {}
     if isinstance(written, list) and isinstance(made, (list, tuple)) and len(written) == len(made):
         return [filled(w, m, schema.get("items")) for w, m in zip(written, made, strict=True)]
@@ -1284,45 +1288,77 @@ def filled(written: Any, made: Any, schema: Any) -> Any:
     stated = {
         key: item["default"]
         for key, item in listed.items()
-        if isinstance(item, Mapping) and "default" in item
+        if isinstance(item, Mapping) and "default" in item and not complete
     }
     left_out = {key: item for key, item in {**stated, **made}.items() if written.get(key) is None}
-    return {**given, **shown(to_jsonable(left_out))}
+    return {**given, **shown(left_out)}
 
 
 def fields_of(value: Any) -> Any:
-    """The fields of a dataclass or a Pydantic model, by the names its schema
-    gives them; any other value as it is."""
+    """The fields of a dataclass or a Pydantic model that may be shown (see
+    :func:`declared`), by the names its schema gives them; any other value as
+    it is."""
     if isinstance(value, type):
         return value
-    if dataclasses.is_dataclass(value):
-        fields = (field for field in dataclasses.fields(value) if field.init and field.repr)
-        return {field.name: getattr(value, field.name) for field in fields}
+    fields = {label: getattr(value, name, None) for name, label in declared(value).items() if label}
     dump = getattr(value, "model_dump", None)
-    if not callable(dump):
-        return value
+    if dataclasses.is_dataclass(value) or not callable(dump):
+        return fields if dataclasses.is_dataclass(value) else value
     try:
-        return dump(mode="json", by_alias=True)
-    except Exception:  # noqa: BLE001 - a field with no JSON form: nothing to show
-        return None
+        private = kept_back(value)
+        return dump(mode="json", by_alias=True, **({"exclude": private} if private else {}))
+    except Exception:  # noqa: BLE001 - a field with no JSON form: take them one at a time
+        return fields or str(value)
 
 
-def shown(data: Any) -> Any:
-    """``data``, defaults as JSON data, without what looks like a secret, by
-    its name or its form, and objects that have only an address to show."""
-    if isinstance(data, list):
-        return [shown(item) for item in data]
-    if not isinstance(data, dict):
-        return data
-    return {key: shown(item) for key, item in data.items() if not hidden(key, item)}
+def declared(value: Any) -> dict[str, str | None]:
+    """The fields of a dataclass or a Pydantic model, each with the name its
+    schema gives it, or ``None`` if it is not to be shown: one declared with
+    ``repr=False``, or one a caller cannot give."""
+    if isinstance(value, type):
+        return {}
+    if dataclasses.is_dataclass(value):
+        return {f.name: f.name if f.init and f.repr else None for f in dataclasses.fields(value)}
+    fields = getattr(type(value), "model_fields", None) or {}
+    return {name: (f.serialization_alias or name) if f.repr else None for name, f in fields.items()}
+
+
+def kept_back(value: Any) -> dict[Any, Any]:
+    """The fields that ``value``, and any model in it, does not show (see
+    :func:`declared`), as ``model_dump`` takes them in ``exclude=``."""
+    labels, items = declared(value), dict[Any, Any]()
+    if labels:
+        items = {name: getattr(value, name, None) for name in labels}
+    elif isinstance(value, (list, tuple)):
+        items = dict(enumerate(value))
+    elif isinstance(value, Mapping):
+        items = dict(value)
+    kept = {key: labels.get(key, "") is None or kept_back(item) for key, item in items.items()}
+    return {key: which for key, which in kept.items() if which}
+
+
+def shown(value: Any, _depth: int = 0) -> Any:
+    """``value``, a default, as JSON data: without the fields :func:`fields_of`
+    leaves out, what looks like a secret by its name or its form, and objects
+    that have only an address to show."""
+    value = str(value) if _depth > 32 else fields_of(value)
+    if isinstance(value, Mapping):
+        items = {str(key): shown(item, _depth + 1) for key, item in value.items()}
+        return {key: item for key, item in items.items() if not hidden(key, item)}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [shown(item, _depth + 1) for item in value]
+    return to_jsonable(value)
 
 
 def hidden(name: str, value: Any) -> bool:
-    """Whether :func:`shown` leaves out ``value``, kept under ``name``."""
+    """Whether :func:`shown` leaves out ``value``, kept under ``name``: for a
+    list, whether it would leave out any of it."""
+    if isinstance(value, list):
+        return any(hidden(name, item) for item in value)
     if not isinstance(value, str) or not value:
         return False
     named = _SECRET_NAME.search(name) or _URL_PASSWORD.search(value) or _ADDRESS.search(value)
-    return named is not None or redact_secrets(value) != value
+    return named is not None or value == _MASKED or redact_secrets(value) != value
 
 
 def is_async_callable(fn: Any) -> bool:
