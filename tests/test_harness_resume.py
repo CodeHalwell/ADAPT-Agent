@@ -8,6 +8,7 @@ import copy
 import dataclasses
 import datetime
 import decimal
+import enum
 import importlib.util
 import itertools
 import json
@@ -513,6 +514,11 @@ def pay_more(order_id: str, amount: float = 5000.0) -> tuple[Any, ...]:
     return (order_id, amount)
 
 
+def pay_a_round_sum(order_id: str, amount: float = 5000) -> tuple[Any, ...]:
+    """Pay for an order."""
+    return (order_id, amount)
+
+
 def pay_and_gift(order_id: str, amount: float = 100.0, gift: str = "a car") -> tuple[Any, ...]:
     """Pay for an order."""
     return (order_id, amount, gift)
@@ -547,6 +553,7 @@ def shown_and_kept(paused: RunResult) -> dict[str, Any]:
     [
         (pay, ("7", 100.0)),
         (pay_more, ("7", 100.0)),  # what was approved
+        (pay_a_round_sum, ("7", 100.0)),
         (pay_and_gift, None),  # nobody approved a car
     ],
 )
@@ -664,6 +671,26 @@ class Visit:
     customer: Customer = dataclasses.field(default_factory=lambda: Customer("a guest"))
 
 
+class State(enum.Enum):
+    OPEN = "open"
+
+
+@dataclasses.dataclass
+class Line:
+    """Its defaults are not of the types its fields have, as is often so."""
+
+    sku: str
+    price: float = 0
+    tags: list[str] = ()  # type: ignore[assignment]
+    state: State = "open"  # type: ignore[assignment]
+    id: str = made_afresh()
+
+
+@dataclasses.dataclass
+class Delivery:
+    line: Line = dataclasses.field(default_factory=lambda: Line("standard"))
+
+
 @dataclasses.dataclass
 class Several:
     parts: list[Unlimited] = dataclasses.field(
@@ -671,7 +698,7 @@ class Several:
     )
 
 
-@pytest.mark.parametrize("hint", [Fee, Unlimited, Visit, Several])
+@pytest.mark.parametrize("hint", [Fee, Unlimited, Visit, Delivery, Several])
 def test_an_approved_payment_is_the_one_the_person_saw(hint: Any) -> None:
     """Only its id is another by now. Given its other defaults as well, a fee
     was added twice, and one that JSON or its own type has no room for was refused."""
@@ -745,14 +772,14 @@ class Plain:
 
 
 @dataclasses.dataclass
-class Model:
-    """Stands in for a Pydantic model that has a private attribute."""
+class Switched:
+    """What it is told when it is made is kept in an attribute that is not a field."""
 
     id: str = made_afresh()
     dry_run: dataclasses.InitVar[bool] = False
 
     def __post_init__(self, dry_run: bool) -> None:
-        self.__pydantic_private__ = {"_dry_run": dry_run}
+        self.live = not dry_run
 
 
 @pytest.mark.parametrize(
@@ -763,13 +790,27 @@ class Model:
         lambda: deque([Flagged(dry_run=True)]),
         lambda: Session(client=Client("the real thing")),
         lambda: Signed(token="the service's"),  # noqa: S106
-        lambda: Model(dry_run=True),
+        lambda: Switched(dry_run=True),
     ],
 )
 def test_an_approved_payment_is_not_made_if_part_of_a_default_would_be_lost(default: Any) -> None:
     hint = {set: set[Flagged], list: list[frozenset[Flagged]], deque: list[Flagged]}
     kind = type(default())
     _, given, answer = approved(hint.get(kind, kind), default(), default())
+    assert given == [] and "was not run" in answer
+
+
+@pytest.mark.parametrize(
+    ("hint", "before", "after"),
+    [
+        (list[Options], [Options(dry_run=True)], []),
+        (Options | None, Options(dry_run=True), None),
+        (Any, datetime.date(2026, 1, 1), None),
+    ],
+)
+def test_nor_if_there_is_nothing_like_it_any_more(hint: Any, before: Any, after: Any) -> None:
+    """What was not shown of it cannot be known, and nor can what it was."""
+    _, given, answer = approved(hint, before, after)
     assert given == [] and "was not run" in answer
 
 
@@ -834,6 +875,25 @@ class Trip:
     @classmethod
     def model_validate(cls, value: dict[str, Any]) -> Any:
         return cls(value["legs"])
+
+
+class Told(Trip):
+    """Notes which of its fields it was given, as a Pydantic model does."""
+
+    model_fields = {"id": SimpleNamespace(repr=True, exclude=None, validation_alias=None)}
+
+    def __init__(self, **values: Any):
+        self.__dict__.update({"id": uuid.uuid4().hex, **values})
+        self.__dict__["__pydantic_fields_set__"] = set(values)
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(**value)
+
+
+def test_an_approved_value_may_be_one_that_was_given_by_now() -> None:
+    seen, (told,), _ = approved(Told)
+    assert seen == {"id": told.id}
 
 
 def test_an_approved_row_that_has_not_changed_is_left_as_it_was() -> None:
@@ -907,8 +967,25 @@ def test_a_pydantic_payment_is_the_one_the_person_saw_too() -> None:
     seen, (payment,), _ = approved(Payment)
     assert payment.pence == seen["pence"] == 10_000  # and not a million
     given = {**payment.model_dump(mode="json"), "tags": ["a", "b", "c"]}
+    given["price"] = float(payment.price)
     given["ref"] = given.pop("reference")
     assert seen == given
+
+
+def test_nor_do_a_pydantic_models_defaults_have_to_be_of_the_types_it_gives_them() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Item(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        sku: str
+        price: decimal.Decimal = 0  # type: ignore[assignment]
+        day: datetime.date = "2026-01-01"  # type: ignore[assignment]
+        id: str = pydantic.Field(default_factory=lambda: uuid.uuid4().hex)
+
+    class Order(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        item: Item = pydantic.Field(default_factory=lambda: Item(sku="standard"))
+
+    seen, (order,), _ = approved(Order)
+    assert seen["item"]["id"] == order.item.id
 
 
 def test_a_checkpoint_from_before_defaults_were_shown_still_resumes() -> None:

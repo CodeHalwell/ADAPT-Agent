@@ -12,11 +12,16 @@ import asyncio
 import copy
 import dataclasses
 import datetime
+import decimal
 import enum
 import itertools
 import json
+import logging
 import time
+import uuid
 from collections import deque
+from collections.abc import Iterable
+from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import Annotated, Any, ClassVar, Literal, NamedTuple, Optional, TypedDict
 
@@ -743,6 +748,11 @@ PARCEL = {
 class Basket:
     """Stands in for a Pydantic model, whose own fields may have defaults."""
 
+    model_fields = {
+        name: SimpleNamespace(repr=True, exclude=None, validation_alias=alias)
+        for name, alias in (("sku", None), ("quantity", "Quantity"))
+    }
+
     def __init__(self, sku: str, quantity: int):
         self.sku, self.quantity = sku, quantity
 
@@ -754,9 +764,6 @@ class Basket:
     @classmethod
     def model_validate(cls, value: dict[str, Any]) -> Basket:
         return cls(value["sku"], value.get("Quantity", 100))
-
-    def model_dump(self, mode: str = "python", by_alias: bool = False) -> dict[str, Any]:
-        return {"sku": self.sku, "Quantity" if by_alias else "quantity": self.quantity}
 
 
 @pytest.mark.parametrize(
@@ -873,6 +880,8 @@ class Server(StandIn):
         "api_key": "0123456789",
         "out": "kept back",
         "card": "4111 1234",
+        "cards": ["4111 1234"],
+        "price": 5,
     }
     notes = {
         "env": {"validation_alias": "environment"},
@@ -883,7 +892,8 @@ class Server(StandIn):
 
     def model_dump(self, include: Any = None, **options: Any) -> Any:
         dumped = super().model_dump(include, **options)
-        return {**dumped, **({"card": "**** 1234"} if "card" in dumped else {})}
+        own = {"card": "**** 1234", "cards": ["**** 1234"], "price": "5 pounds"}
+        return {**dumped, **{name: item for name, item in own.items() if name in dumped}}
 
 
 class ServerWithClient(Server):
@@ -909,9 +919,11 @@ def handles(hint: Any, default: Any = None) -> Tool:
 @pytest.mark.parametrize("written", [{}, {"order": {}}, {"order": {"environment": None}}])
 def test_a_models_defaults_have_the_names_its_schema_gives_them(model: Any, written: Any) -> None:
     """A rule is written with the names the model is told. Under another one,
-    the default is not there to be checked."""
-    seen = {"environment": "production", "area": "north", "card": "**** 1234"}
-    assert shown_to_approver(handles(model, model()), written) == {"order": seen}
+    the default is not there to be checked. Nor can it compare a price that is
+    not a number, though a card stays masked as its model writes it."""
+    seen = {"environment": "production", "area": "north", "price": 5}
+    masked = {"card": "**** 1234", "cards": ["**** 1234"]}
+    assert shown_to_approver(handles(model, model()), written) == {"order": {**seen, **masked}}
 
 
 def test_a_value_a_model_was_given_beyond_its_fields_is_shown() -> None:
@@ -1044,6 +1056,15 @@ def test_items_that_their_list_has_changed_are_shown_the_defaults_in_their_place
         assert [row["note"] for row in rows_of(Renames, written)] == ["none", "changed"]
 
 
+def test_an_item_that_a_model_adds_is_not_one_that_the_call_wrote() -> None:
+    class Adds(SortsItsRows):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            return cls(rows=[*super().model_validate(value).rows, RowModel(sku="insurance")])
+
+    assert rows_of(Adds, [{"sku": "a"}]) == [{"sku": "a", "quantity": 100, "size": {"wide": 1}}]
+
+
 def test_rows_with_an_id_made_for_each_are_shown_one_each() -> None:
     class Numbered(StandIn):
         defaults = {"sku": "", "id": ""}
@@ -1085,6 +1106,20 @@ def test_the_defaults_of_a_named_tuple_are_shown() -> None:
     assert shown_to_approver(handles(Pays), mine) == mine
 
 
+def test_a_list_that_becomes_a_shorter_named_tuple_is_shown_as_it_was_written() -> None:
+    class Span(NamedTuple):
+        low: int
+        high: int
+
+    class Spans(StandIn):
+        defaults = {"span": Span(0, 1)}
+
+        def __init__(self, **values: Any):
+            super().__init__(span=Span(min(values["span"]), max(values["span"])))
+
+    assert rows_of(list[Spans], [{"span": [3, 1, 2]}]) == [{"span": [3, 1, 2]}]
+
+
 def test_the_items_of_a_set_are_shown_with_their_defaults() -> None:
     written = [row for sku in "abcdefgh" for row in ({"sku": sku}, {"sku": sku, "quantity": 1})]
     assert rows_of(set[Row], written) == [{"quantity": 100, **row} for row in written]
@@ -1092,6 +1127,49 @@ def test_the_items_of_a_set_are_shown_with_their_defaults() -> None:
         rows_of(set[Row], [{"sku": "a"}, {"sku": "a", "quantity": 100}])
         == [{"sku": "a", "quantity": 100}] * 2
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class Stock:
+    sku: str = "a"
+    quantity: int = 1
+    place: str = "north"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "place", self.place.lower())
+
+
+def test_an_item_that_is_another_ones_double_is_shown_the_same_defaults() -> None:
+    """A set has one of them. The last was shown the "b" that nobody had taken yet."""
+    written = [{"sku": "b"}, {"sku": "a", "place": "North"}, {"quantity": 1, "place": "north"}]
+    full = {"sku": "a", "quantity": 1, "place": "north"}
+    assert rows_of(set[Stock], written) == [{**full, **row} for row in written]
+
+
+def test_an_item_that_says_null_is_shown_its_own_defaults() -> None:
+    class Backwards(SortsItsRows):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            return cls(rows=[PricedRow.model_validate(row) for row in value["rows"]][::-1])
+
+    written = [{"sku": "a"}, {"sku": "a", "note": None}]
+    assert rows_of(Backwards, written) == [
+        {"sku": "a", "price": 11, "note": "none"},
+        {"sku": "a", "price": 11, "note": None},
+    ]
+
+
+def test_an_item_whose_null_a_default_stood_in_for_is_the_one_in_its_place() -> None:
+    @dataclasses.dataclass
+    class Ticket:
+        seat: str | None = dataclasses.field(default_factory=lambda: f"seat {next(made)}")
+        id: int = dataclasses.field(default_factory=lambda: next(made))
+
+    made = itertools.count()
+    assert rows_of(list[Ticket], [{"seat": None}, {}]) == [
+        {"seat": "seat 0", "id": 1},
+        {"seat": "seat 2", "id": 3},
+    ]
 
 
 def test_an_item_that_cannot_be_found_is_shown_as_the_model_wrote_it() -> None:
@@ -1109,8 +1187,8 @@ def test_a_name_that_is_not_text_is_shown_as_json_has_it() -> None:
     class Colour(enum.Enum):
         RED = "red"
 
-    assert shown_to_approver(handles(dict, {Colour.RED: 1, 2: 3}), {}) == {
-        "order": {"red": 1, "2": 3}
+    assert shown_to_approver(handles(dict, {Colour.RED: 1, 2: 3, True: 4}), {}) == {
+        "order": {"red": 1, "2": 3, "true": 4}
     }
 
 
@@ -1196,10 +1274,12 @@ class Listing:
         "sku": noted(validation_alias="SKU"),
         "margin": noted(exclude=True),
         "made": noted(),
+        "dry_run": noted(),
     }
     sku: str = "a"
     margin: int = 7
     made: int = dataclasses.field(default=1, init=False)
+    dry_run: dataclasses.InitVar[bool] = True  # the class says so, whatever this one was told
 
 
 class Shop(StandIn):
@@ -1305,13 +1385,33 @@ def test_a_default_inside_something_with_a_secrets_name_is_not_shown() -> None:
         assert shown_to_approver(enter, {"credentials": written}) == seen
 
 
+@dataclasses.dataclass
+class Visit:
+    place: str = "north"
+    account: Account = dataclasses.field(default_factory=Account, repr=False)
+    accounts: list[Account] = dataclasses.field(default_factory=list, repr=False)
+
+
+def test_nor_is_one_inside_a_field_that_is_kept_private() -> None:
+    for written in ({"account": {"user": "you"}}, {"accounts": [{}]}, {}):
+        seen = {**written, "place": "north"}
+        assert shown_to_approver(handles(Visit), {"order": written}) == {"order": seen}
+
+
 def test_a_null_the_default_stands_in_for_is_shown_as_the_default() -> None:
+    """If that is not to be shown, neither is the null, as it is not what the tool uses."""
+
     @tool(strict=True)
-    def pay(order_id: str, amount: float = 100.0, note: str | None = "none given") -> str:
+    def pay(
+        order_id: str,
+        amount: float = 100.0,
+        note: str | None = "none given",
+        token: str = "0123456789",
+    ) -> str:
         """Pay for an order."""
         return "paid"
 
-    written = {"order_id": "7", "amount": None, "note": None}
+    written = {"order_id": "7", "amount": None, "note": None, "token": None}
     assert shown_to_approver(pay, written) == {"order_id": "7", "amount": 100.0, "note": None}
 
 
@@ -1325,11 +1425,16 @@ def test_a_default_that_may_be_a_secret_or_is_only_an_object_is_not_shown() -> N
         db_password: str = "hunter2",
         login: str = "sk-0123456789abcdef",
         database: str = "postgres://me:hunter2@db/shop",
-        headers: dict = {"Authorization": "Bearer 0123456789", "Accept": "json"},  # noqa: B006
+        headers: dict = {  # noqa: B006
+            "Authorization": "Bearer 0123456789",
+            "X-API-Key": "0123456789",
+            "Accept": "json",
+        },
+        private_keys: list = ["0123456789"],  # noqa: B006
+        passwords: dict = {"me": "hunter2"},  # noqa: B006
         client: Any = object(),  # noqa: B008
         clients: list = [object()],  # noqa: B006, B008
         logins: list = ["me", "sk-0123456789abcdef"],  # noqa: B006
-        word: str = "**********",
         credentials: dict = {"user": "me", "word": "hunter2"},  # noqa: B006
         nonce: Any = b"\xff\xfe",
         wifi_password: int = 12345678,
@@ -1350,6 +1455,323 @@ def test_a_default_that_may_be_a_secret_or_is_only_an_object_is_not_shown() -> N
         "pattern": "*",
     }
     assert shown_to_approver(call, {"url": "x", "api_key": "mine"})["api_key"] == "mine"
+
+
+class Paint(enum.Enum):
+    RED = "red"
+    MIXED = {"red": 1, "api_key": "0123456789"}
+
+
+@pytest.mark.parametrize(
+    ("default", "seen"),
+    [
+        (datetime.datetime(2026, 1, 2, 3, 4), "2026-01-02T03:04:00"),
+        (datetime.date(2026, 1, 2), "2026-01-02"),
+        (PurePosixPath("/data"), "/data"),
+        (uuid.UUID(int=5), "00000000-0000-0000-0000-000000000005"),
+        (decimal.Decimal("20.10"), 20.1),
+        (decimal.Decimal("0.12345678901234567890"), "0.12345678901234567890"),
+        (decimal.Decimal("1E+400"), "1E+400"),  # more than a number in JSON can be
+        (Paint.RED, "red"),
+        (Paint.MIXED, {"red": 1}),
+    ],
+)
+def test_a_default_is_shown_as_a_call_would_give_it(default: Any, seen: Any) -> None:
+    assert shown_to_approver(handles(Any, default), {}) == {"order": seen}
+
+
+@pytest.mark.parametrize("fail_closed", [True, False])
+@pytest.mark.parametrize(("amount", "blocks"), [("20", False), ("1000", True)])
+def test_a_rule_can_compare_a_decimal(amount: str, blocks: bool, fail_closed: bool) -> None:
+    """As text, 20 was refused with the rule closed, and 1000 paid with it open."""
+
+    @tool
+    def pay(order_id: str, amount: Any = decimal.Decimal(amount)) -> str:  # noqa: B008
+        """Pay for an order."""
+        return "paid"
+
+    enforcer = PolicyEnforcer(fail_closed=fail_closed)
+    enforcer.add_rule("limit", "A limit", "tool['arguments']['amount'] > 500", action="block")
+    agent, _ = make_agent(
+        [tool_calls(("pay", {"order_id": "7"})), reply("ok")],
+        tools=[pay],
+        gate=GovernanceGate(policy_enforcer=enforcer),
+    )
+    assert bool(agent.run("go").blocked) is blocks
+
+
+class Settings:
+    def __repr__(self) -> str:
+        return "Settings(client_secret='hunter2')"
+
+
+class Masked:
+    """Stands in for a ``SecretStr``, or one whose text is the secret itself."""
+
+    def __str__(self) -> str:
+        return "hunter2"
+
+    def __repr__(self) -> str:
+        return "Masked('**********')"
+
+
+class MaskedText(str):
+    def __repr__(self) -> str:
+        return "MaskedText('***')"
+
+
+class Broken:
+    def __str__(self) -> str:
+        raise ValueError("not open")
+
+
+class Reveals(StandIn):
+    """Its JSON form has the secret, for a request that needs it."""
+
+    defaults = {"word": Masked(), "place": "north"}
+
+    def model_dump(self, include: Any = None, **options: Any) -> Any:
+        return {name: str(getattr(self, name)) for name in include or self.defaults}
+
+
+@pytest.mark.parametrize(
+    "default",
+    [logging.getLogger("app"), Settings(), Settings, Masked(), MaskedText("hunter2"), Broken()],
+)
+def test_an_object_that_has_no_text_of_its_own_or_masks_it_is_not_shown(default: Any) -> None:
+    assert shown_to_approver(handles(Any, default), {}) == {}
+    assert shown_to_approver(handles(Any, {"it": default, "n": 1}), {}) == {"order": {"n": 1}}
+
+
+def test_a_secret_that_its_model_writes_out_is_not_shown() -> None:
+    assert shown_to_approver(handles(Reveals), {"order": {}}) == {"order": {"place": "north"}}
+
+
+def test_a_root_model_is_shown_as_what_it_holds() -> None:
+    class Root(StandIn):
+        __pydantic_root_model__ = True
+        defaults = {"root": None}
+
+        def model_dump(self, include: Any = None, **options: Any) -> Any:
+            return self.root
+
+    class Kept(Root):
+        notes = {"root": {"repr": False}}
+        defaults = {"root": None}
+
+    held = {"root": 5, "more": [6]}
+    assert shown_to_approver(handles(Any, Root(root=held)), {}) == {"order": held}
+    assert shown_to_approver(handles(Any, Kept(root="9931")), {}) == {}
+
+
+def test_a_default_that_pydantic_describes_is_the_one_in_the_description() -> None:
+    """As in ``limit: int = Field(default=10, ge=1)``, which its ``validate_call`` allows."""
+
+    class FieldInfo:
+        default = 10
+
+        def __str__(self) -> str:
+            return "required=False default=10"
+
+    assert shown_to_approver(handles(int, FieldInfo()), {}) == {"order": 10}
+
+
+def run_once(made: Tool, arguments: dict[str, Any]) -> Any:
+    """The result of a run that calls ``made`` once, with nobody to approve it."""
+    agent, _ = make_agent([tool_calls((made.name, arguments)), reply("ok")], tools=[made])
+    return agent.run("go").trajectory.tool_calls[0].result
+
+
+class Mail(StandIn):
+    """Stands in for a model that takes any iterable, which can be read once."""
+
+    defaults = {"to": (), "copies": ()}
+
+    def __init__(self, **values: Any):
+        super().__init__(**{name: iter(value) for name, value in values.items()})
+
+    def model_dump(self, include: Any = None, **options: Any) -> Any:
+        return {name: list(getattr(self, name)) for name in include or self.defaults}
+
+
+def test_showing_a_call_does_not_use_up_what_the_tool_is_given() -> None:
+    """The model's JSON form read all there was, and the mail was sent to nobody."""
+
+    def send(mail: Any) -> list[str]:
+        """Send a mail."""
+        return [*mail.to, *mail.copies]
+
+    send.__annotations__["mail"] = Mail
+    assert run_once(tool(send), {"mail": {"to": ["ann", "bob"]}}) == ["ann", "bob"]
+
+
+def test_a_pydantic_models_own_code_does_not_run_to_show_a_call() -> None:
+    """It read the iterator, revealed the secret, and could take any time it liked."""
+    pydantic = pytest.importorskip("pydantic")
+    ran: list[str] = []
+
+    class Post(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        to: Iterable[str]
+        word: pydantic.SecretStr = pydantic.SecretStr("hunter2")
+        cards: list[str] = ["4111 1234"]
+
+        @pydantic.field_serializer("word", when_used="json")
+        def reveal(self, word: Any) -> Any:
+            return word.get_secret_value()
+
+        @pydantic.field_serializer("cards")
+        def mask(self, cards: list[str]) -> list[str]:
+            return ["**** " + card[-4:] for card in cards]
+
+        @pydantic.computed_field  # type: ignore[prop-decorator]
+        @property
+        def total(self) -> int:
+            ran.append("total")
+            return 1
+
+    def send(post: Any) -> list[str]:
+        """Send a letter."""
+        return [*post.to, *post.cards]
+
+    send.__annotations__["post"] = Post
+    written = {"post": {"to": ["ann", "bob"]}}
+    assert run_once(tool(send), written) == ["ann", "bob", "4111 1234"] and ran == []
+    seen = {"post": {**written["post"], "cards": ["**** 1234"]}}
+    assert shown_to_approver(tool(send), written) == seen
+
+
+def test_a_default_that_pydantic_has_in_its_own_way_is_not_shown_as_another() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    @pydantic.dataclasses.dataclass
+    class Options:
+        limit: int = 5
+        dry_run: dataclasses.InitVar[bool] = True
+
+        def __post_init__(self, dry_run: bool) -> None:
+            self.live = not dry_run
+
+    @pydantic.validate_call
+    def search(
+        query: str,
+        limit: int = pydantic.Field(default=10, ge=1),
+        options: Any = Options(dry_run=False),  # noqa: B008
+    ) -> list[Any]:
+        """Search."""
+        return [limit, options.live]
+
+    made = tool(name="search", description="Search.")(search)
+    assert run_once(made, {"query": "a"}) == [10, True]
+    seen = {"query": "a", "limit": 10, "options": {"limit": 5}}
+    assert shown_to_approver(made, {"query": "a"}) == seen
+
+
+class Remote:
+    """Stands in for a client that has an answer to any name, such as one for XML-RPC."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        self.asked.append(name)
+        return lambda *args, **options: self.asked.append(f"{name}()")
+
+
+def test_a_client_that_answers_to_any_name_is_not_asked() -> None:
+    remote = Remote()
+
+    @tool
+    def find(order_id: str, client: Any = remote) -> str:
+        """Find an order."""
+        return "found"
+
+    assert run_once(find, {"order_id": "7"}) == "found" and remote.asked == []
+
+
+def test_a_servers_schema_that_makes_no_sense_does_not_end_the_run() -> None:
+    def call(**arguments: Any) -> str:
+        return "called"
+
+    schema = {"type": "object", "properties": 5}
+    made = Tool(call, "call", "Call a server.", schema, foreign_schema=True)
+    assert run_once(made, {}) == "called"
+
+
+@dataclasses.dataclass
+class Leaf:
+    name: str
+    tree: Any = None
+
+
+@dataclasses.dataclass
+class Tree:
+    leaves: list[Leaf]
+
+    def __post_init__(self) -> None:
+        for leaf in self.leaves:
+            leaf.tree = self
+
+
+def test_what_leads_back_to_where_it_is_is_not_shown_again() -> None:
+    """Each leaf showed the tree, in it each leaf, and so on."""
+    leaves = [{"name": "a"}, {"name": "b"}, {"name": "c"}]
+    assert shown_to_approver(handles(Tree), {"order": {"leaves": leaves}}) == {
+        "order": {"leaves": leaves}
+    }
+    tree = Tree([Leaf("a"), Leaf("b")])
+    assert shown_to_approver(handles(Any, tree), {}) == {"order": {"leaves": leaves[:2]}}
+
+
+@dataclasses.dataclass
+class Stop:
+    links: list[Any]
+
+
+def test_a_default_that_is_too_long_to_read_is_not_shown() -> None:
+    """A gate that scans what it is shown refused each call for its length."""
+    assert shown_to_approver(handles(Any, "x" * 9_000), {}) == {"order": "x" * 9_000}
+    stops = [Stop([]) for _ in range(12)]
+    for stop in stops:
+        stop.links = [other for other in stops if other is not stop]
+    table = {str(n): None for n in range(5_000)}
+    for long in ("x" * 11_000, PurePosixPath("x" * 11_000), table, [[""] * 100] * 200, stops):
+        assert shown_to_approver(handles(Any, {"it": long}), {}) == {}
+
+
+class Box(StandIn):
+    defaults = {"inside": None, "amount": 100}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(**{name: cls.model_validate(item) for name, item in value.items()})
+
+
+def test_a_call_cannot_nest_a_default_out_of_sight() -> None:
+    """How deep a default goes has a limit, but not how deep the call has it."""
+    written: dict[str, Any] = {}
+    seen: dict[str, Any] = {"inside": None, "amount": 100}
+    deep: Any = 1
+    for _ in range(18):
+        written, seen, deep = {"inside": written}, {"inside": seen, "amount": 100}, [deep]
+    assert shown_to_approver(handles(Box), {"order": written}) == {"order": seen}
+    assert shown_to_approver(handles(Any, deep), {}) == {}
+
+
+class Renamed(StandIn):
+    defaults = {"note": "", "place": "north"}
+    notes = {"note": {"validation_alias": "Note"}}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(note=value["Note"])
+
+
+def test_a_text_full_of_colons_is_looked_through_at_once() -> None:
+    """Each was taken for the end of a user's name, and all after it for the password."""
+    order = {"Note": "http://" + ":" * 80_000}
+    began = time.perf_counter()
+    assert shown_to_approver(handles(Renamed), {"order": order})["order"]["place"] == "north"
+    assert time.perf_counter() - began < 3
 
 
 @pytest.mark.parametrize(("foreign", "seen"), [(False, {"amount": 100}), (True, {})])

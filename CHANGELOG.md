@@ -35,17 +35,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out, the approver of a harness agent saw an order number, and the tool paid its default
   of 100. Nor did a rule such as `tool['arguments']['env'] == 'production'` fire on a tool
   whose default is production. The gate, an approver, an `ask` question, a paused call, a
-  dry run and a rule about earlier calls now see every value the tool will use, those in a
+  dry run and a rule about earlier calls now see the values the tool will use, those in a
   dataclass or a Pydantic model included. A call approved on resume runs with the values
   the person saw, or not at all. The history, the trajectory and the logs keep the call as
   the model made it. Check two kinds of rule: `amount > 500` no longer refuses a call only
   because the amount was left out, and `'amount' not in tool['arguments']` is no longer
-  true of an argument with a default.
+  true of an argument with a default. A detector reads the defaults too.
 - A default that looks like a secret, by its name (`api_key`, `token`) or its form, is not
-  shown to any of them, nor is a field declared with `repr=False`, or in Pydantic with
-  `exclude=True`. The description of a `CodeInterpreter` printed a default that looks like
-  a secret for the model to read; it now shows `...` instead. Pass a key in `deps=`, not
-  in a default.
+  shown to any of them. Nor is a field declared with `repr=False`, or in Pydantic with
+  `exclude=True`, an object with no text of its own, such as a client, or a default of more
+  than about 10,000 characters. The description of a `CodeInterpreter` printed a default
+  that looks like a secret for the model to read; it now shows `...` instead. Pass a key in
+  `deps=`, not in a default.
 
 ## [0.13.1] - 2026-12-27
 

@@ -225,14 +225,20 @@ so a rule on `tool['arguments']['amount']` is checked against what the tool will
 use. This covers the fields of a dataclass or a Pydantic model, by the names the
 tool's schema gives them, and the earlier calls in `state`. What the model did
 write is shown as it wrote it. The history, the trajectory and a stream keep the
-call as the model made it.
+call as the model made it. A `Decimal` is shown as a number, so that a rule can
+compare it. For a tool on someone else's server, an MCP server's say, the gate
+sees what is sent.
 
-Three kinds of default are not shown: one that looks like a secret, by its name
-(`api_key`, `token`, `password`) or its form; a field declared with `repr=False`,
-or in Pydantic with `exclude=True`; and an object that JSON has no form for. No
-such list is complete, so take a key from the run's
-[dependencies](#dependencies-and-the-run-context) and not from a default. For a
-tool on someone else's server, an MCP server's say, the gate sees what is sent.
+Some defaults are not shown:
+
+- one that looks like a secret, by its name (`api_key`, `token`, `password`) or
+  its form. No such list is complete, so take a key from the run's
+  [dependencies](#dependencies-and-the-run-context) and not from a default;
+- a field declared with `repr=False`, or in Pydantic with `exclude=True`;
+- a field that its class works out (`init=False`), such as a total;
+- an object with no text of its own, such as a client or a logger, or one that
+  masks it, as a `SecretStr` does;
+- one of more than about 10,000 characters.
 
 **Policy rules see the run.** `check_tool_call` receives the run state as
 `state`: `agent_id`, `turn`, `messages`, `tool_calls` and `tool_call_count`,
@@ -1737,9 +1743,10 @@ What resuming does:
   as not approved, as a refused call is (`approved=False`).
 - An approved call runs with the arguments the person was shown. A default that
   is made afresh for each call, such as an id, or that your code has changed in
-  the meantime, is the one they saw. If the tool cannot be given it, because its
-  type would convert it once more for instance, or if the tool has gained an
-  argument, the call is not run, and the model is told why.
+  the meantime, is the one they saw. The call is not run, and the model is told
+  why, if the tool cannot be given that value, if something they were not shown
+  would be lost with it (a field with `repr=False`, say), or if the tool has
+  gained an argument. To find out, a `default_factory` may run more than once.
 - It is the same run: the run id, turns, tool calls, spend, taint and state
   (`RunContext.state`, which policy rules read as `session_state`) carry on,
   and the result covers all of it. `max_turns`, `max_tool_calls` and the
