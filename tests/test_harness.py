@@ -18,7 +18,7 @@ import json
 import time
 from collections import deque
 from types import SimpleNamespace
-from typing import Annotated, Any, ClassVar, Literal, Optional, TypedDict
+from typing import Annotated, Any, ClassVar, Literal, NamedTuple, Optional, TypedDict
 
 import pytest
 
@@ -930,11 +930,35 @@ class RowModel(StandIn):
 
 class SortsItsRows(StandIn):
     defaults = {"rows": []}
+    row: Any = RowModel
 
     @classmethod
     def model_validate(cls, value: dict[str, Any]) -> Any:
-        rows = [RowModel(**row) for row in value["rows"]]
-        return cls(rows=sorted(rows, key=lambda row: (row.sku, row.quantity)))
+        rows = [cls.row.model_validate(row) for row in value["rows"]]
+        return cls(rows=sorted(rows, key=lambda row: [getattr(row, name) for name in row.defaults]))
+
+
+class PricedRow(StandIn):
+    """Its price depends on what it is."""
+
+    defaults = {"sku": "", "price": 0, "note": "none"}
+
+    def __init__(self, **values: Any):
+        super().__init__(**{"price": {"a": 11, "b": 10}.get(values["sku"].lower()), **values})
+        self.model_fields_set = set(values)
+
+
+class LoudRow(PricedRow):
+    def __init__(self, **values: Any):
+        super().__init__(**{**values, "sku": values["sku"].upper()})
+
+
+class SortsPrices(SortsItsRows):
+    row = PricedRow
+
+
+class SortsAndShouts(SortsItsRows):
+    row = LoudRow
 
 
 def rows_of(hint: Any, written: list[Any]) -> Any:
@@ -950,6 +974,115 @@ def test_an_item_that_has_moved_is_shown_its_own_defaults() -> None:
     written = [{"sku": "b"}, {"sku": "a", "quantity": 1}, {"sku": "a"}]
     seen = [{"size": {"wide": 1}, "quantity": 100, **row} for row in written]
     assert rows_of(SortsItsRows, written) == seen
+
+
+@pytest.mark.parametrize("hint", [SortsPrices, SortsAndShouts])
+def test_an_item_that_has_moved_is_shown_the_price_that_is_its_own(hint: Any) -> None:
+    """Each gave the same fields, so nothing but their values tells them apart,
+    and those are not what was written where the row's class converts them."""
+    assert rows_of(hint, [{"sku": "b"}, {"sku": "a"}]) == [
+        {"sku": "b", "price": 10, "note": "none"},
+        {"sku": "a", "price": 11, "note": "none"},
+    ]
+
+
+def test_an_item_that_could_be_two_of_them_is_the_one_with_its_defaults() -> None:
+    written = [{"sku": "a", "price": 11}, {"sku": "a", "note": "in"}]
+    assert rows_of(SortsPrices, written) == [
+        {**written[0], "note": "none"},
+        {**written[1], "price": 11},
+    ]
+
+
+def test_an_order_that_has_moved_is_shown_its_own_defaults_too() -> None:
+    """Some of its rows gave a price. Those that did not have one by now, which
+    is not what tells the orders apart."""
+
+    class Order(SortsPrices):
+        defaults = {"place": "", "rows": [], "fee": 0}
+
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            rows = super().model_validate(value).rows
+            fresh = [setattr(row, "note", next(notes)) for row in rows if row.note == "none"]
+            assert fresh
+            return cls(place=value["place"], rows=rows, fee=len(value["place"]))
+
+    class Orders(SortsItsRows):
+        row = Order
+
+    notes = (f"note {n}" for n in itertools.count())
+    rows = [{"sku": "a"}, {"sku": "b", "note": "given"}]
+    written = [{"place": place, "rows": rows} for place in ("the north", "a town")]
+    assert [order["fee"] for order in rows_of(Orders, written)] == [9, 6]
+
+
+def test_rows_told_apart_by_something_private_are_shown_their_own_defaults() -> None:
+    class Keyed(StandIn):
+        defaults = {"pin": "", "price": 0}
+        notes = {"pin": {"repr": False}}
+
+        def __init__(self, **values: Any):
+            super().__init__(**{"price": int(values["pin"]), **values})
+
+    class Several(SortsItsRows):
+        row = Keyed
+
+    written = [{"pin": "2"}, {"pin": "1"}]
+    assert rows_of(Several, written) == [{"pin": "2", "price": 2}, {"pin": "1", "price": 1}]
+
+
+def test_items_that_their_list_has_changed_are_shown_the_defaults_in_their_place() -> None:
+    class Renames(SortsPrices):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            order = super().model_validate(value)
+            order.rows[-1].sku, order.rows[-1].note = "another", "changed"
+            return order
+
+    for written in ([{"sku": "a"}, {"sku": "b"}], [{"sku": "a"}, {"sku": "a"}]):
+        assert [row["note"] for row in rows_of(Renames, written)] == ["none", "changed"]
+
+
+def test_rows_with_an_id_made_for_each_are_shown_one_each() -> None:
+    class Numbered(StandIn):
+        defaults = {"sku": "", "id": ""}
+
+        def __init__(self, **values: Any):
+            super().__init__(**{"id": f"id {next(ids)}", **values})
+
+    class Several(SortsItsRows):
+        row = Numbered
+
+    ids = itertools.count(1)
+    written = [{"sku": "b"}, {"sku": "a"}, {"sku": "a", "id": "given"}, {"sku": "a"}]
+    seen = rows_of(Several, written)
+    assert [row["id"] for row in seen][2] == "given" and len({row["id"] for row in seen}) == 4
+
+
+class Pay(NamedTuple):
+    order: str
+    amount: int = 100
+    api_key: str = "0123456789"
+
+
+class Pays(StandIn):
+    defaults = {"pay": Pay("9")}
+
+    def __init__(self, **values: Any):
+        super().__init__(**{name: Pay(*items) for name, items in values.items()})
+
+    def model_dump(self, include: Any = None, **options: Any) -> Any:
+        return {"pay": list(self.pay)}
+
+
+def test_the_defaults_of_a_named_tuple_are_shown() -> None:
+    """Its items have names, so a secret among them can be told."""
+    written = {"order": {"pay": ["7"]}}
+    assert shown_to_approver(handles(Pays), written) == {"order": {"pay": ["7", 100, "..."]}}
+    assert shown_to_approver(handles(Pays), {"order": {}}) == {"order": {"pay": ["9", 100, "..."]}}
+    mine = {"order": {"pay": ["7", 5, "my own key"]}}
+    assert shown_to_approver(handles(Pays), mine) == mine
 
 
 def test_the_items_of_a_set_are_shown_with_their_defaults() -> None:
@@ -1104,6 +1237,30 @@ def test_a_real_dataclass_of_pydantics_is_shown_in_the_same_way() -> None:
         assert shown_to_approver(handles(Order), {"order": written}) == seen
 
 
+def test_the_rows_that_a_pydantic_model_has_sorted_are_shown_their_own_prices() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Priced(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        sku: str
+        price: int = pydantic.Field(default_factory=lambda given: {"A": 11, "B": 10}[given["sku"]])
+
+        @pydantic.field_validator("sku")
+        @classmethod
+        def in_capitals(cls, sku: str) -> str:
+            return sku.upper()
+
+    class Order(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        rows: list[Priced]
+
+        @pydantic.field_validator("rows")
+        @classmethod
+        def in_order(cls, rows: list[Priced]) -> list[Priced]:
+            return sorted(rows, key=lambda row: row.sku)
+
+    seen = shown_to_approver(handles(Order), {"order": {"rows": [{"sku": "b"}, {"sku": "a"}]}})
+    assert seen == {"order": {"rows": [{"sku": "b", "price": 10}, {"sku": "a", "price": 11}]}}
+
+
 def test_a_pydantic_models_collections_keep_its_names_and_its_secrets() -> None:
     pydantic = pytest.importorskip("pydantic")
 
@@ -1125,6 +1282,27 @@ def test_a_pydantic_models_collections_keep_its_names_and_its_secrets() -> None:
     written = {"by": {"red": {"pin": "mine"}}, "queue": [{}], "on": {"2026-02-02T00:00:00": 2}}
     seen = {**written, "by": {"red": {**part, "pin": "mine"}}, "queue": [part]}
     assert shown_to_approver(handles(Order), {"order": written}) == {"order": seen}
+
+
+@dataclasses.dataclass
+class Account:
+    user: str = "me"
+    word: str = "hunter2"
+
+
+def test_a_default_inside_something_with_a_secrets_name_is_not_shown() -> None:
+    """Nor does it matter whether the call wrote some of it."""
+
+    @tool
+    def enter(credentials: Account = Account(), place: Account = Account()) -> str:  # noqa: B008
+        """Enter."""
+        return "in"
+
+    place = {"user": "me", "word": "hunter2"}
+    assert shown_to_approver(enter, {}) == {"place": place}
+    for written in ({}, {"user": "you"}, {"word": "mine"}):
+        seen = {"credentials": written, "place": place}
+        assert shown_to_approver(enter, {"credentials": written}) == seen
 
 
 def test_a_null_the_default_stands_in_for_is_shown_as_the_default() -> None:

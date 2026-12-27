@@ -17,10 +17,13 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -709,10 +712,147 @@ def test_an_approved_payment_is_not_made_without_what_the_person_was_not_shown(
     assert list(seen) == ["id", "limit"] and given == [] and "was not run" in answer
 
 
+@dataclasses.dataclass(frozen=True)
+class Flagged:
+    id: str = made_afresh()
+    dry_run: bool = dataclasses.field(default=False, repr=False, compare=False)
+
+
+class Client:
+    """An object of a class that does not say when two of them are equal."""
+
+    def __init__(self, place: str = "a test"):
+        self.place, self.itself = place, [self]
+
+
+@dataclasses.dataclass
+class Session:
+    id: str = made_afresh()
+    client: Any = dataclasses.field(default_factory=Client, repr=False)
+    lock: Any = dataclasses.field(default_factory=threading.Lock, repr=False)
+
+
+@dataclasses.dataclass
+class Signed:
+    id: str = made_afresh()
+    token: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex, repr=False)
+
+
+@dataclasses.dataclass
+class Plain:
+    id: str = made_afresh()
+    token: str = dataclasses.field(default="none", repr=False)
+
+
+@dataclasses.dataclass
+class Model:
+    """Stands in for a Pydantic model that has a private attribute."""
+
+    id: str = made_afresh()
+    dry_run: dataclasses.InitVar[bool] = False
+
+    def __post_init__(self, dry_run: bool) -> None:
+        self.__pydantic_private__ = {"_dry_run": dry_run}
+
+
+@pytest.mark.parametrize(
+    "default",
+    [
+        lambda: {Flagged(dry_run=True)},
+        lambda: [frozenset({Flagged(dry_run=True)})],
+        lambda: deque([Flagged(dry_run=True)]),
+        lambda: Session(client=Client("the real thing")),
+        lambda: Signed(token="the service's"),  # noqa: S106
+        lambda: Model(dry_run=True),
+    ],
+)
+def test_an_approved_payment_is_not_made_if_part_of_a_default_would_be_lost(default: Any) -> None:
+    hint = {set: set[Flagged], list: list[frozenset[Flagged]], deque: list[Flagged]}
+    kind = type(default())
+    _, given, answer = approved(hint.get(kind, kind), default(), default())
+    assert given == [] and "was not run" in answer
+
+
+@pytest.mark.parametrize("token", [lambda: "the service's", lambda: uuid.uuid4().hex])
+def test_nor_if_the_class_that_holds_it_made_that_part(token: Any) -> None:
+    """The approved id can only be given to a new one, which has no token."""
+
+    @dataclasses.dataclass
+    class Order:
+        plain: Plain = dataclasses.field(default_factory=lambda: Plain(token=token()))
+
+    _, given, answer = approved(Order)
+    assert given == [] and "was not run" in answer
+
+
+def test_nor_if_there_is_no_telling_whether_something_would_be_lost() -> None:
+    class Table:
+        def __eq__(self, other: Any) -> Any:
+            raise ValueError("which of its cells?")
+
+    @dataclasses.dataclass
+    class Order:
+        id: str = made_afresh()
+        table: Any = dataclasses.field(default_factory=Table, repr=False)
+
+    _, given, answer = approved(Order)
+    assert given == [] and "was not run" in answer
+
+
+def test_what_a_payments_own_class_makes_afresh_does_not_stop_it() -> None:
+    for defaults in ((), (Session(), Session())):
+        seen, (session,), _ = approved(Session, *defaults)
+        assert seen == {"id": session.id} and session.client.place == "a test"
+    seen, (signed,), _ = approved(Signed)
+    assert seen == {"id": signed.id} and signed.token
+
+
 def test_an_approved_payment_may_have_something_private_that_its_class_knows() -> None:
     seen, (options,), _ = approved(Options, Options(limit=7.0), Options(limit=8.0))
     assert seen == {"id": options.id, "limit": 7.0} and options.limit == 7.0
     assert options.dry_run is False
+
+
+class Leg(NamedTuple):
+    place: str
+    api_key: str = "0123456789"
+    ticket: Any = None
+
+
+class Trip:
+    """Stands in for a Pydantic model that has a list of named tuples."""
+
+    model_fields = {"legs": SimpleNamespace(repr=True, exclude=None, validation_alias=None)}
+
+    def __init__(self, legs: list[Any]):
+        self.legs = [Leg(*leg[:2], *(Signed(**ticket) for ticket in leg[2:])) for leg in legs]
+
+    @classmethod
+    def model_json_schema(cls) -> dict[str, Any]:
+        return {"type": "object"}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(value["legs"])
+
+
+def test_an_approved_row_that_has_not_changed_is_left_as_it_was() -> None:
+    """Only the ticket's id is another by now. The first leg's key is not shown,
+    so it cannot be given back, but nor does it have to be."""
+
+    def book(trip: Any) -> str:
+        """Book a trip."""
+        return "booked"
+
+    book.__annotations__["trip"] = Trip
+    booking = tool(book)
+    written = {"trip": {"legs": [["York"], ["Bath", "my own", {}]]}}
+    before, _ = booking.prepare(written)
+    seen = to_jsonable(booking.with_defaults(written, before or {}))
+    assert seen["trip"]["legs"][0] == ["York", "...", None]
+    then, _ = booking.prepare_as_seen(written, seen)
+    assert then is not None and then["trip"].legs[0].api_key == "0123456789"
+    assert then["trip"].legs[1].ticket.id == seen["trip"]["legs"][1][2]["id"]
 
 
 def test_an_approved_value_is_not_given_as_its_text() -> None:
@@ -723,6 +863,26 @@ def test_an_approved_value_is_not_given_as_its_text() -> None:
     days = iter([datetime.date(2026, 1, 1), datetime.date(2026, 1, 2)])
     seen, given, answer = approved(Dated)
     assert seen == {"when": "2026-01-01"} and given == [] and "was not run" in answer
+
+
+def test_a_pydantic_payment_is_not_made_without_what_is_private_either() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Login(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        id: str = pydantic.Field(default_factory=lambda: uuid.uuid4().hex)
+        word: Any = pydantic.SecretStr("the usual")
+        _dry_run: bool = pydantic.PrivateAttr(default=False)
+
+    def dry_run() -> Any:
+        login = Login()
+        login._dry_run = True
+        return login
+
+    for default in (dry_run, lambda: Login(word=pydantic.SecretStr("another"))):
+        _, given, answer = approved(Login, default(), default())
+        assert given == [] and "was not run" in answer
+    seen, (login,), _ = approved(Login, Login(), Login())
+    assert seen == {"id": login.id}
 
 
 def test_a_pydantic_payment_is_the_one_the_person_saw_too() -> None:

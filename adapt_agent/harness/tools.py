@@ -35,7 +35,6 @@ function is called.
 from __future__ import annotations
 
 import asyncio
-import collections
 import collections.abc as abc
 import contextlib
 import copy
@@ -360,13 +359,16 @@ class Tool:
         now = to_jsonable(self.with_defaults(arguments, today))
         if now == saw:
             return today, []
+        again, _ = self.prepare(arguments)
         for more in range(3):
             kwargs = self._prepare_until(arguments, now, saw, more)
             same = self._prepare_until(arguments, saw, now, more)
-            if kwargs is None or same is None:
+            if again is None or kwargs is None or same is None:
                 continue
-            if alike(*map(self._completed, (same, today, kwargs))):
-                return kwargs, []
+            one, two, other, twice = map(self._completed, (same, today, kwargs, again))
+            with contextlib.suppress(Exception):  # an object that cannot be compared
+                if alike(one, two, other, twice, {}):
+                    return kwargs, []
         return None, ["the tool can no longer be given the values that were approved"]
 
     def _prepare_until(
@@ -1341,6 +1343,7 @@ def filled(written: Any, made: Part, schema: Any) -> Any:
     ``made`` is what they were converted to, so it holds the defaults that
     apply. Where it is plain data and has none, ``schema``'s own ``default`` is
     used. ``null`` for a field whose default stood in for it counts as left out.
+    What has a secret's name is as it was written.
     """
     if not isinstance(written, (Mapping, list)):
         return written
@@ -1348,13 +1351,18 @@ def filled(written: Any, made: Part, schema: Any) -> Any:
     schema = schema if isinstance(schema, Mapping) else {}
     if isinstance(written, list) and isinstance(inner, list):
         pairs = zip(written, partners(written, made.value, inner), strict=True)
-        return [filled(item, part, schema.get("items")) for item, part in pairs]
+        rest = plain(made)[len(written) :] if item_names(made.value) else []
+        return [filled(item, part, schema.get("items")) for item, part in pairs] + rest
     if not isinstance(written, Mapping) or not isinstance(inner, dict):
         return written
     listed = schema.get("properties")
     listed = listed if isinstance(listed, Mapping) else {}
     given = {
-        key: filled(item, inner.get(key, Part(None)), listed.get(key))
+        key: (
+            item
+            if _SECRET_NAME.search(key)
+            else filled(item, inner.get(key, Part(None)), listed.get(key))
+        )
         for key, item in written.items()
     }
     stated = {
@@ -1369,62 +1377,96 @@ def filled(written: Any, made: Part, schema: Any) -> Any:
 def partners(written: list[Any], made: Any, inner: list[Part]) -> list[Part]:
     """What each item of ``written``, a list, became, as far as can be told.
 
-    That is the one in its place, unless ``made`` is a set, which has no order,
-    or a model sorted the list or dropped doubles. Then it is one with the same
-    values, if there is one: an item with more values goes first, and two
-    share one only where they must.
+    That is the one in its place, if it has the item's values. If not, a model
+    may have converted the items, sorted them or dropped doubles, and a set has
+    no order. So each item is converted on its own, and found by the values it
+    has then. In a list as long as it was, those not found are the ones left
+    over, in their order.
     """
-    kept = len(inner) == len(written) and not isinstance(made, (set, frozenset))
-    if kept and all(map(fits, written, inner)):
+    if item_names(made):
+        return inner[: len(written)]
+    if not any(isinstance(item, (Mapping, list)) for item in written):
+        return [Part(None)] * len(written)
+    ordered = len(inner) == len(written) and not isinstance(made, (set, frozenset))
+    held = [set(values_in(plain(part, hide=False))) for part in inner]
+    names = {where for values in held for where, _ in values}
+    wrote = [{each for each in values_in(item) if each[0] in names} for item in written]
+    if ordered and all(map(set.issubset, wrote, held)):
         return inner
-    holders: dict[Any, set[int]] = {}
-    for spot, part in enumerate(inner):
-        for where, value in values_in(plain(part)):
-            holders.setdefault((where, value), set()).add(spot)
-    places, everyone = {where for where, _ in holders}, set(range(len(inner)))
-    known = {
-        n: [each for each in values_in(item) if each[0] in places]
-        for n, item in enumerate(written)
-        if isinstance(item, Mapping)
-    }
-    found: dict[int, int] = {}
-    free = set(everyone)
-    for n in sorted(known, key=lambda n: -len(known[n])):
-        same = everyone.intersection(*(holders.get(each, ()) for each in known[n]))
-        if same:
-            found[n] = min(same & free or same)
-            free.discard(found[n])
-    return [inner[found[n]] if n in found else Part(None) for n in range(len(written))]
+    kinds = [kind for kind in dict.fromkeys(type(part.value) for part in inner) if converts(kind)]
+    full = [on_its_own(item, kinds) for item in written]
+    known = list(map(converted, wrote, full))
+    if ordered and all(map(set.issubset, known, held)):
+        return inner
+    found = matched(known, full, held, share=not ordered)
+    rest = iter(sorted({*range(len(inner))} - {*found.values()}) if ordered else ())
+    spots = [found[n] if n in found else next(rest, None) for n in range(len(written))]
+    return [Part(None) if spot is None else inner[spot] for spot in spots]
 
 
-def values_in(item: Any, where: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], Any]]:
-    """Each plain value in a mapping, however deep, after the names that lead to
-    it. Those in a list are left out, as is ``null``."""
+def values_in(item: Any, where: tuple[Any, ...] = ()) -> Iterator[tuple[tuple[Any, ...], Any]]:
+    """Each plain value in JSON data, however deep, after the names that lead to
+    it. A place in a list is not named, as it may be another by now."""
     if isinstance(item, Mapping):
         for key, value in item.items():
             yield from values_in(value, (*where, key))
-    elif where and item is not None and not isinstance(item, list):
+    elif isinstance(item, list):
+        for value in item:
+            yield from values_in(value, (*where, None))
+    elif item is not None:
         yield where, item
 
 
-def fits(written: Any, part: Part) -> bool:
-    """Whether ``part`` was given each field ``written`` has. Only a Pydantic
-    model can tell."""
-    was_given = getattr(part.value, "model_fields_set", None)
-    if was_given is None or not isinstance(written, Mapping):
-        return True
-    names = {label: name for name, label in declared(part.value).items()}
-    return all(
-        names[key] in was_given
-        for key, item in written.items()
-        if item is not None and key in names
-    )
+def converts(kind: type) -> bool:
+    return dataclasses.is_dataclass(kind) or callable(getattr(kind, "model_validate", None))
 
 
-def parts(made: Part) -> dict[str, Part] | list[Part] | None:
-    """What a value holds: the fields of a dataclass or a Pydantic model that
-    may be shown (see :func:`declared`), by the names its schema gives them, or
-    the items of a mapping, a list or a set. ``None`` for any other value."""
+def on_its_own(item: Any, kinds: Iterable[type]) -> set[Any]:
+    """All the values that ``item`` has once the first of ``kinds`` to take it has
+    converted it: those it gives, and the defaults."""
+    for kind in kinds:
+        with contextlib.suppress(Exception):
+            return set(values_in(plain(Part(coerce(kind, item)), hide=False)))
+    return set(values_in(item))
+
+
+def converted(wrote: set[Any], full: set[Any]) -> set[Any]:
+    """The values that an item gives, ``wrote``, as they are in ``full``, all
+    that it has: the same where they have not changed, and otherwise whatever is
+    under their name. One whose name is not there is left as it was."""
+    changed, there = {where for where, _ in wrote - full}, {where for where, _ in full}
+    lost = {each for each in wrote if each[0] not in there}
+    return wrote & full | {each for each in full if each[0] in changed} | lost
+
+
+def matched(
+    known: list[set[Any]], full: list[set[Any]], held: list[set[Any]], share: bool
+) -> dict[int, int]:
+    """Where in ``held`` each item is, by its place: one that has all its
+    ``known`` values, and as many as can be of its ``full`` ones. An item with
+    more values goes first, and two ``share`` one only where they must."""
+    holders: dict[Any, set[int]] = {}
+    for spot, values in enumerate(held):
+        for each in values:
+            holders.setdefault(each, set()).add(spot)
+    found: dict[int, int] = {}
+    everyone, free = set(range(len(held))), set(range(len(held)))
+    for n in sorted(range(len(known)), key=lambda n: -len(known[n])):
+        same = everyone.intersection(*(holders.get(each, ()) for each in known[n]))
+        same = same & free or (same if share else set())
+        for each in full[n] - known[n]:
+            same = same & holders.get(each, set()) or same
+        if same:
+            found[n] = min(same)
+            free.discard(found[n])
+    return found
+
+
+def parts(made: Part, hide: bool = True) -> dict[str, Part] | list[Part] | None:
+    """What a value holds: the fields of a dataclass or a Pydantic model, by the
+    names its schema gives them, or the items of a mapping, a list or a set.
+    ``None`` for any other value. Without ``hide``, it has the fields that are
+    not to be shown as well (see :func:`declared`)."""
     value, form = made
     if isinstance(value, type):
         return None
@@ -1432,17 +1474,17 @@ def parts(made: Part) -> dict[str, Part] | list[Part] | None:
     if form is _NO_FORM:
         form = own_form(value, names)
     if getattr(type(value), "__pydantic_root_model__", False):
-        return parts(Part(value.root, form))
+        return parts(Part(value.root, form), hide)
     if names:
         forms = form if isinstance(form, Mapping) else {}
         return {
             label: Part(getattr(value, name, None), forms.get(name, _NO_FORM))
-            for name, label in names.items()
-            if label is not None
+            for name, (label, may_be_seen) in names.items()
+            if may_be_seen or not hide
         }
     held = items_of(value, form)
     if held is None and isinstance(form, (Mapping, list)):
-        return parts(Part(form))
+        return parts(Part(form), hide)
     return held
 
 
@@ -1459,24 +1501,30 @@ def items_of(value: Any, form: Any) -> dict[str, Part] | list[Part] | None:
     return list(map(Part, value)) if isinstance(value, (list, tuple, set, frozenset)) else None
 
 
-def declared(value: Any, in_model: bool = False) -> dict[str, str | None]:
+def item_names(value: Any) -> tuple[str, ...]:
+    """The names a named tuple has for its items; none for any other value."""
+    return tuple(getattr(value, "_fields", ())) if isinstance(value, tuple) else ()
+
+
+def declared(value: Any, in_model: bool = False) -> dict[str, tuple[str, bool]]:
     """The fields of a dataclass or a Pydantic model, and any it was given
-    beyond those, each with the name its schema gives it. That is ``None`` if it
-    is not to be shown: one declared with ``repr=False`` or ``exclude=True``,
-    one a caller cannot give, or a secret that its schema's name for it hides.
+    beyond those, each with the name its schema gives it and whether it may be
+    shown. Not to be shown are one declared with ``repr=False`` or
+    ``exclude=True``, one a caller cannot give, and a secret that its schema's
+    name for it hides.
 
     A dataclass's own names are those of its schema, unless Pydantic made it
     and it is ``in_model``, a part of a model."""
     if isinstance(value, type):
         return {}
     own = dataclasses.fields(value) if dataclasses.is_dataclass(value) else ()
-    names = {f.name: f.name if f.init and f.repr else None for f in own}
-    names.update({name: name for name in getattr(value, "model_extra", None) or ()})
+    names = {f.name: (f.name, f.init and f.repr) for f in own}
+    names.update({name: (name, True) for name in getattr(value, "model_extra", None) or ()})
     for name, field in fields_of(type(value)).items():
         label = name if own and not in_model else name_in_schema(name, field.validation_alias)
         secret = label != name and hidden(name, getattr(value, name, None))
-        may_be_seen = field.repr and not field.exclude and names.get(name, name) and not secret
-        names[name] = label if may_be_seen else None
+        _, may_be_seen = names.get(name, (name, True))
+        names[name] = label, may_be_seen and field.repr and not field.exclude and not secret
     return names
 
 
@@ -1516,18 +1564,33 @@ def shown(inner: Mapping[str, Part], _depth: int = 0) -> dict[str, Any]:
     return {key: item for key, item in items.items() if not hidden(key, item)}
 
 
-def plain(part: Part, _depth: int = 0) -> Any:
-    """A value as JSON data, for :func:`shown`. A set is sorted, as its own
-    order is not the same after a restart."""
+def plain(part: Part, _depth: int = 0, hide: bool = True) -> Any:
+    """A value as JSON data, for :func:`shown`; without ``hide``, with nothing
+    left out or masked."""
     if _depth > 32:
         return str(part.value)
-    inner = parts(part)
+    inner = parts(part, hide)
     if isinstance(inner, dict):
-        return shown(inner, _depth + 1)
+        if hide:
+            return shown(inner, _depth + 1)
+        return {key: plain(each, _depth + 1, hide) for key, each in inner.items()}
     if isinstance(inner, list):
-        items = [plain(each, _depth + 1) for each in inner]
-        return sorted(items, key=json.dumps) if isinstance(part.value, (set, frozenset)) else items
-    return to_jsonable(part.value) if part.form is _NO_FORM else part.form
+        items = [plain(each, _depth + 1, hide) for each in inner]
+        return as_listed(part.value, items) if hide else items
+    return part.form if hide and part.form is not _NO_FORM else to_jsonable(part.value)
+
+
+def as_listed(value: Any, items: list[Any]) -> list[Any]:
+    """``items``, those of ``value``, as they are shown: ``...`` for one of a
+    named tuple that is :func:`hidden`, and sorted for a set, as its own order
+    is not the same after a restart."""
+    if isinstance(value, (set, frozenset)):
+        return sorted(items, key=json.dumps)
+    names = item_names(value) or [""] * len(items)
+    return [
+        "..." if name and hidden(name, item) else item
+        for name, item in zip(names, items, strict=True)
+    ]
 
 
 def hidden(name: str, value: Any) -> bool:
@@ -1551,6 +1614,8 @@ def given_back(written: Any, now: Any, saw: Any, more: int) -> Any:
     Of an object the call leaves out, that is only the values that differ. With
     ``more`` it is the others too, as its class may not know them or need them:
     1 for all but a ``null``, 2 for all."""
+    if written is not None and now == saw:
+        return written
     if isinstance(now, Mapping) and isinstance(saw, Mapping):
         own = written if isinstance(written, Mapping) else {}
         rest = more if written is None else 0
@@ -1561,32 +1626,61 @@ def given_back(written: Any, now: Any, saw: Any, more: int) -> Any:
         }
         return {**own, **wanted}
     if isinstance(now, list) and isinstance(saw, list) and len(now) == len(saw):
-        items = written if isinstance(written, list) else [None] * len(saw)
+        items = [*written] if isinstance(written, list) else []
+        items += [None] * (len(saw) - len(items))
         return [given_back(*each, more) for each in zip(items, now, saw, strict=True)]
     return saw
 
 
-def alike(one: Any, two: Any, other: Any) -> bool:
-    """Whether ``one`` is what ``two`` is, with the fields that are not shown.
+def alike(one: Any, two: Any, other: Any, again: Any, met: dict[tuple[int, ...], Any]) -> bool:
+    """Whether ``one`` is what ``two`` is, in all that they hold, shown or not.
 
     What is made afresh each time may differ. There ``one`` is not what
-    ``other`` is either, though both were made in the same way."""
-    if one is two or type(one) is not type(two):
-        return one is two
-    its, others, inner = inside(one), inside(other), inside(two)
-    if inner:
-        return all(k in its and alike(its[k], item, others.get(k)) for k, item in inner.items())
-    text = plain(Part(one))
-    return bool(text == plain(Part(two)) or text != plain(Part(other)))
+    ``other`` is, which was made in the same way, nor is ``two`` what ``again``
+    is. ``met`` has those looked at so far, as an object may lead back to itself."""
+    these = one, two, other, again
+    key = tuple(map(id, these))
+    if one is two or key in met:
+        return True
+    if type(one) is not type(two):
+        return False
+    met[key] = these
+    its, inner, others, agains = map(inside, these)
+    if its or inner:
+        return its.keys() == inner.keys() and all(
+            alike(its[k], item, others.get(k, its[k]), agains.get(k, item), met)
+            for k, item in inner.items()
+        )
+    return equal(one, two) or not (equal(one, other) or equal(two, again))
 
 
 def inside(value: Any) -> dict[Any, Any]:
-    """All that a value holds, with the fields :func:`parts` leaves out."""
+    """All that a value holds, shown or not: the fields of a dataclass or a
+    Pydantic model, the items of a collection, or the attributes of an object
+    of a class that does not say when two are equal."""
+    names = declared(value)
+    if names:
+        private = getattr(value, "__pydantic_private__", None) or {}
+        return {**{name: getattr(value, name, None) for name in names}, **private}
     if isinstance(value, Mapping):
         return dict(value)
-    if isinstance(value, (list, tuple, collections.deque)):
+    if isinstance(value, (set, frozenset)):
+        return {json.dumps(plain(Part(item))): item for item in value}
+    if isinstance(value, abc.Collection) and not isinstance(value, (str, bytes, bytearray)):
         return dict(enumerate(value))
-    return {name: getattr(value, name, None) for name in declared(value)}
+    if type(value).__eq__ is not object.__eq__:
+        return {}
+    state = object.__getstate__(value)
+    held = state if isinstance(state, tuple) else (state,)
+    return {key: item for each in held if isinstance(each, dict) for key, item in each.items()}
+
+
+def equal(one: Any, two: Any) -> bool:
+    """Whether two values that hold no others are equal; by their text, but for
+    an address, if their class does not say."""
+    if type(one).__eq__ is object.__eq__:
+        return _NOT_TEXT.sub("", repr(one)) == _NOT_TEXT.sub("", repr(two))
+    return bool(one == two)
 
 
 def is_async_callable(fn: Any) -> bool:
