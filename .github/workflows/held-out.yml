@@ -1,0 +1,58 @@
+name: Held-out check
+
+# A pull request is otherwise judged only by the tests it contains, and a
+# failing check can be made to pass by fixing the code *or* by editing the
+# check. This runs the BASE branch's tests against the pull request's code,
+# and requires every base-branch mutant to still exist.
+#
+# Failing here is not necessarily a defect: it means the change alters
+# behaviour an existing test pinned, i.e. it amends the specification. A
+# maintainer reviews exactly those tests and applies the `spec-amendment`
+# label, which skips this job. What a change only adds does not fail it.
+#
+# It has a workflow of its own so that the label starts this job again, and not
+# all of CI.
+
+on:
+  pull_request:
+    # `labeled`/`unlabeled`, as a re-run alone replays the original event,
+    # without the label.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+# A new push, or a label, supersedes the run before.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # The script is run from the base checkout, not the pull request's: a check
+  # the change under review can rewrite is not held out. (This workflow file is
+  # itself read from the pull request -- CODEOWNERS covers .github/ for that.)
+  held-out:
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'spec-amendment') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Base-branch tests against this change
+        run: |
+          if [ -f .base/scripts/heldout_check.py ]; then
+            python .base/scripts/heldout_check.py --base .base --head .
+          else
+            echo "Base branch predates the held-out check; nothing to hold out."
+          fi

@@ -275,6 +275,29 @@ def test_ci_audits_dependencies_and_runs_on_other_operating_systems() -> None:
     assert any("windows" in s for s in systems) and any("macos" in s for s in systems)
 
 
+def test_a_label_starts_the_held_out_check_again_and_not_all_of_ci() -> None:
+    """To skip one job, the label used to start thirty again."""
+    started = []
+    for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        on_pull_request = triggers(read_workflow(path.name)).get("pull_request") or {}
+        if {"labeled", "unlabeled"} & set(on_pull_request.get("types", ())):
+            started.append(path.name)
+    assert started == ["held-out.yml"]
+
+
+def test_every_pull_request_is_held_out_unless_the_label_says_otherwise() -> None:
+    workflow = read_workflow("held-out.yml")
+    types = ["opened", "synchronize", "reopened", "labeled", "unlabeled"]
+    assert triggers(workflow) == {"pull_request": {"types": types}}
+    assert workflow["permissions"] == {"contents": "read"}
+    (job,) = workflow["jobs"].values()
+    label = "contains(github.event.pull_request.labels.*.name, 'spec-amendment')"
+    assert job["if"] == f"${{{{ !{label} }}}}" and "continue-on-error" not in job
+    # With the base branch's copy of the script, as a change could rewrite its own.
+    commands = "\n".join(step.get("run", "") for step in job["steps"])
+    assert " python .base/scripts/heldout_check.py --base .base --head .\n" in commands
+
+
 def test_the_docs_workflow_never_deploys_from_a_pull_request() -> None:
     workflow = read_workflow("docs.yml")
     assert {"pull_request", "workflow_call", "workflow_dispatch"} <= set(triggers(workflow))
