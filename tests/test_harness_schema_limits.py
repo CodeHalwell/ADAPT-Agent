@@ -116,6 +116,9 @@ def test_a_long_list_of_distinct_ids_is_an_ordinary_call() -> None:
         ([None, None], False),
         ([{"a": 1}, {"a": 2}], True),
         ([{"a": 1}, {"a": 1}], False),
+        ([[True], [1]], True),
+        ([{"a": [0]}, {"a": [False]}], True),
+        ([{"a": [0]}, {"a": [0.0]}], False),
     ],
 )
 def test_items_are_unique_as_json_has_it(items: list[Any], unique: bool) -> None:

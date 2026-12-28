@@ -370,15 +370,15 @@ class Tool:
         if today is None or saw is None:
             return today, problems
         now = to_jsonable(self.with_defaults(arguments, today))
-        if now == saw:
+        if same(now, saw):
             return today, []
         again, _ = self.prepare(arguments)
         for more in range(3):
             kwargs = self._prepare_until(arguments, now, saw, more)
-            same = self._prepare_until(arguments, saw, now, more)
-            if again is None or kwargs is None or same is None:
+            control = self._prepare_until(arguments, saw, now, more)
+            if again is None or kwargs is None or control is None:
                 continue
-            one, two, other, twice = map(self._completed, (same, today, kwargs, again))
+            one, two, other, twice = map(self._completed, (control, today, kwargs, again))
             with contextlib.suppress(Exception):  # an object that cannot be compared
                 if alike(one, two, other, twice, {}):
                     return kwargs, []
@@ -400,7 +400,7 @@ class Tool:
             if kwargs is None:
                 return None
             seen = to_jsonable(self.with_defaults(arguments, kwargs))
-            if seen == wanted:
+            if same(seen, wanted):
                 return kwargs
             trying = given_back(tried, seen, wanted, more)
         return None
@@ -1212,13 +1212,21 @@ def type_name(value: Any) -> str:
 
 
 def same(a: Any, b: Any) -> bool:
-    """JSON equality: ``True`` is not ``1``."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    """JSON equality: ``True`` is not ``1``, nor is ``[True]`` ``[1]``, which are
+    equal in Python. ``1.0`` is ``1``."""
     try:
-        return bool(a == b)
+        return bool(a == b) and same_booleans(a, b)
     except Exception:  # noqa: BLE001
         return False
+
+
+def same_booleans(a: Any, b: Any) -> bool:
+    """Whether what is a boolean in ``a`` is one in ``b``, which equals it."""
+    if isinstance(a, Mapping):
+        return all(same_booleans(item, b[key]) for key, item in a.items())
+    if isinstance(a, (list, tuple)):
+        return all(map(same_booleans, a, b))
+    return isinstance(a, bool) == isinstance(b, bool)
 
 
 def label(path: str) -> str:
@@ -1878,7 +1886,7 @@ def given_back(written: Any, now: Any, saw: Any, more: int) -> Any:
     Of an object the call leaves out, that is only the values that differ. With
     ``more`` it is the others too, as its class may not know them or need them:
     1 for all but a ``null``, 2 for all."""
-    if written is not None and now == saw:
+    if written is not None and same(now, saw):
         return written
     if isinstance(now, Mapping) and isinstance(saw, Mapping):
         own = written if isinstance(written, Mapping) else {}
@@ -1886,7 +1894,7 @@ def given_back(written: Any, now: Any, saw: Any, more: int) -> Any:
         wanted = {
             key: given_back(own.get(key), now.get(key), item, more)
             for key, item in saw.items()
-            if key not in now or now[key] != item or rest > (item is None)
+            if key not in now or not same(now[key], item) or rest > (item is None)
         }
         return {**own, **wanted}
     if isinstance(now, list) and isinstance(saw, list) and len(now) == len(saw):
@@ -1952,7 +1960,7 @@ def equal(one: Any, two: Any) -> bool:
     """Whether two values that hold no others are equal; by their text, but for
     an address, if their class does not say, and as JSON data if ``two`` is that."""
     if isinstance(two, (str, int, float)):
-        return bool(plain(Part(one), Room()) == two)
+        return same(plain(Part(one), Room()), two)
     if type(one).__eq__ is object.__eq__:
         return _ADDRESS.sub("", repr(one)) == _ADDRESS.sub("", repr(two))
     return bool(one == two)

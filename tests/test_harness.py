@@ -352,6 +352,16 @@ def test_validation_keywords() -> None:
     ]
 
 
+def test_a_true_in_a_list_or_an_object_is_not_a_1_either() -> None:
+    schema = {"properties": {"e": {"enum": [[True], {"a": 0}]}, "c": {"const": {"a": [False]}}}}
+    assert validate(schema, {"e": [True], "c": {"a": [False]}}) == []
+    assert validate(schema, {"e": {"a": 0.0}}) == []
+    assert validate(schema, {"e": [1], "c": {"a": [0]}}) == [
+        'e: must be one of [[true], {"a": 0}]',
+        'c: must be {"a": [false]}',
+    ]
+
+
 def test_arguments_are_converted_to_the_annotated_types() -> None:
     @tool
     def ship(address: Address, colour: Colour, size: int, pair: tuple[int, int]) -> str:

@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A tolerance below 0 is refused before `adapt evaluate` runs the agent, not after.
+- In a tool's schema, `enum`, `const` and `uniqueItems` told `true` from `1`, but not
+  `[true]` from `[1]`, nor `{"a": false}` from `{"a": 0}`. They do now.
 - **A payment could be made twice.** If `max_seconds` ran out while a harness agent's tool
   was at work, the model was told that the call "was not run", and the next turn of a
   session could make it again. The model is now told that the call did not finish and may

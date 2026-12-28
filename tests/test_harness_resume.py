@@ -571,6 +571,15 @@ def test_an_approved_call_runs_as_the_person_was_shown_it(then: Any, ran: Any) -
         assert call.result == ran
 
 
+def test_a_store_may_give_back_a_round_number_without_its_point() -> None:
+    """As one written in JavaScript does: 100.0 and 100 are one number in JSON."""
+    paused, agent = paused_payment(pay, pay)
+    record = shown_and_kept(paused)
+    record["paused"]["waiting"][0]["shown"]["amount"] = 100
+    done = agent.resume(record, decisions={"a": True})
+    assert repr(done.trajectory.tool_calls[0].result) == "('7', 100.0)"
+
+
 def test_a_default_made_afresh_for_each_call_is_the_one_the_person_saw() -> None:
     made = iter(["r1", "r2", "r3"])
 
@@ -723,6 +732,54 @@ def test_an_approved_payment_is_not_made_if_it_would_be_another() -> None:
 
 
 @dataclasses.dataclass
+class Choice:
+    sure: Any = True
+
+
+@pytest.mark.parametrize(
+    ("hint", "before", "after"),
+    [
+        (bool | int, True, 1),
+        (Any, 0, False),
+        (list[Any], [True, 0], [1, 0]),
+        (dict[str, Any], {"rows": [{"sure": 0}]}, {"rows": [{"sure": False}]}),
+        (Choice, Choice(), Choice(1)),
+    ],
+)
+def test_a_true_that_a_person_approved_does_not_become_a_1(
+    hint: Any, before: Any, after: Any
+) -> None:
+    """They are equal in Python, so the tool was given the default of today."""
+    seen, (given,), _ = approved(hint, before, after)
+    assert repr(seen) == repr(to_jsonable(before)) and repr(given) == repr(before)
+
+
+def test_nor_does_one_in_a_payment_that_the_call_gives() -> None:
+    made = itertools.chain([True], itertools.repeat(1))
+
+    @dataclasses.dataclass
+    class Fresh:
+        sure: Any = dataclasses.field(default_factory=lambda: next(made))
+
+    seen, (fresh,), _ = approved(Fresh)
+    assert seen["sure"] is True and fresh.sure is True
+
+
+def test_an_approved_payment_is_not_made_if_its_class_makes_a_1_of_a_true() -> None:
+    @dataclasses.dataclass
+    class Counted:
+        sure: Any = 1
+
+        def __post_init__(self) -> None:
+            self.sure = int(self.sure)
+
+    before = Counted()
+    before.sure = True
+    seen, given, answer = approved(Counted, before, Counted())
+    assert seen["sure"] is True and given == [] and "was not run" in answer
+
+
+@dataclasses.dataclass
 class Options:
     id: str = made_afresh()
     limit: float = 5.0
@@ -772,6 +829,14 @@ class Plain:
 
 
 @dataclasses.dataclass
+class Retried:
+    """``True`` is for as many times as it takes."""
+
+    id: str = made_afresh()
+    retries: bool | int = dataclasses.field(default=1, repr=False)
+
+
+@dataclasses.dataclass
 class Switched:
     """What it is told when it is made is kept in an attribute that is not a field."""
 
@@ -790,6 +855,7 @@ class Switched:
         lambda: deque([Flagged(dry_run=True)]),
         lambda: Session(client=Client("the real thing")),
         lambda: Signed(token="the service's"),  # noqa: S106
+        lambda: Retried(retries=True),
         lambda: Switched(dry_run=True),
     ],
 )
