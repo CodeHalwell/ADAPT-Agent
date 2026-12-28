@@ -14,6 +14,9 @@ catches the general case, with no list:
 2. **No mutant may disappear.** Every id in the base branch's
    ``mutation_check.py`` must still exist in the pull request's.
 
+What a change only adds is no failure: a name or an optional parameter in the
+public API, an extra in ``pyproject.toml``, a test file for a new mutant.
+
 Neither failure means the change is wrong. Behaviour is allowed to change, and
 then the tests that pinned the old behaviour must change with it. It means the
 change is an *amendment to the specification* rather than an implementation
@@ -74,17 +77,19 @@ print("\\n".join(m.id for m in module.MUTANTS))
 """
 
 
-#: Files at the repository root that decide *which* tests pytest collects, or how it runs them.
-_PYTEST_CONTROL_FILES = (
-    "pyproject.toml",
-    "pytest.ini",
-    ".pytest.ini",
-    "pytest.toml",
-    ".pytest.toml",
-    "tox.ini",
-    "setup.cfg",
-    "conftest.py",
-)
+#: Set for the base branch's tests. The one that records the public API then accepts additions.
+HELD_OUT = "ADAPT_HELD_OUT"
+
+#: Where pytest looks for its settings, in its order, and what marks them in a file others share.
+_PYTEST_SETTINGS = {
+    "pytest.toml": "",
+    ".pytest.toml": "",
+    "pytest.ini": "",
+    ".pytest.ini": "",
+    "pyproject.toml": "[tool.pytest",
+    "tox.ini": "[pytest]",
+    "setup.cfg": "[tool:pytest]",
+}
 
 
 def mutant_ids(script: Path) -> set[str] | None:
@@ -113,16 +118,41 @@ def removed_mutants(base: Path, head: Path) -> list[str]:
     return sorted(before - (after or set()))
 
 
-def use_base_pytest_config(base: Path, work: Path) -> None:
-    """Give ``work`` the base branch's pytest settings and root-level hooks, or none.
+def use_base_pytest_config(base: Path, work: Path) -> Path:
+    """Put the base branch's root-level hooks and pytest settings, if it has any,
+    into ``work``, and return the file pytest is to read its settings from.
 
-    The head's configuration could otherwise deselect a base test
-    (``addopts = "--deselect ..."``) and pass without touching it.
+    From the head's own settings pytest could learn to skip a base test
+    (``addopts = "--deselect ..."``), which would pass without being run. The
+    rest of the head's ``pyproject.toml`` stays, as tests read it too: with the
+    base's in its place, docs that name a new extra look wrong.
     """
-    for name in _PYTEST_CONTROL_FILES:
-        (work / name).unlink(missing_ok=True)
-        if (base / name).is_file():
-            shutil.copy2(base / name, work / name)
+    (work / "conftest.py").unlink(missing_ok=True)
+    if (base / "conftest.py").is_file():
+        shutil.copy2(base / "conftest.py", work / "conftest.py")
+    for name, mark in _PYTEST_SETTINGS.items():
+        if (base / name).is_file() and mark in (base / name).read_text(encoding="utf-8"):
+            return Path(shutil.copy2(base / name, work / (f"base-{name}" if mark else name)))
+    none = work / "pytest.ini"
+    none.write_text("[pytest]\n", encoding="utf-8")
+    return none
+
+
+def add_new_test_files(base: Path, head: Path, work: Path) -> list[str]:
+    """Put the test files that only the head has into ``work``, and return what
+    tells pytest not to run them.
+
+    A new mutant may name one, and the base branch's test of the mutant list
+    looks whether it is there.
+    """
+    ignore = []
+    for path in sorted((head / "tests").rglob("test_*.py")):
+        name = path.relative_to(head)
+        if path.is_file() and not (base / name).exists():
+            (work / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, work / name)
+            ignore.append(f"--ignore={name}")
+    return ignore
 
 
 def run_base_tests(base: Path, head: Path, timeout: float) -> tuple[bool, list[str], str]:
@@ -132,8 +162,8 @@ def run_base_tests(base: Path, head: Path, timeout: float) -> tuple[bool, list[s
     nothing on the head's side may narrow the run: pytest's settings come from
     the base branch (:func:`use_base_pytest_config`), ``tests`` is named
     explicitly rather than left to ``testpaths``, and ``PYTEST_ADDOPTS`` is
-    dropped. As ``pyproject.toml`` is then the base branch's, the scratch tree
-    is run from source through ``PYTHONPATH`` and never installed.
+    dropped. The scratch tree is run from source through ``PYTHONPATH`` and
+    never installed.
 
     Returns ``(passed, failing test ids, summary line)``.
     """
@@ -150,14 +180,17 @@ def run_base_tests(base: Path, head: Path, timeout: float) -> tuple[bool, list[s
         shutil.copytree(head, work, ignore=ignore)
         shutil.rmtree(work / "tests", ignore_errors=True)
         shutil.copytree(base / "tests", work / "tests", ignore=_IGNORED)
-        use_base_pytest_config(base, work)
+        settings = use_base_pytest_config(base, work)
+        ignore = add_new_test_files(base, head, work)
 
         env = dict(os.environ)
         env["PYTHONPATH"] = str(work)  # the scratch copy, not an installed package
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["CI"] = "1"  # derandomized property tests: same examples every run
+        env[HELD_OUT] = "1"
         env.pop("PYTEST_ADDOPTS", None)
         cmd = [sys.executable, "-m", "pytest", "tests", "-q", "--no-cov", "-p", "no:cacheprovider"]
+        cmd += ["-c", settings.name, *ignore]
         try:
             proc = subprocess.run(
                 cmd, cwd=work, env=env, capture_output=True, text=True, timeout=timeout

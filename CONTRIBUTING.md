@@ -181,7 +181,13 @@ exist, so a mutant cannot be deleted to make a change pass. It fails when your
 change alters behaviour that an existing test pinned — including when you updated that test to match. That is
 often exactly right; it means the change amends the specification, and a
 maintainer confirms it by applying the `spec-amendment` label. Say in the PR
-description which existing tests you changed and why. To run it locally:
+description which existing tests you changed and why.
+
+What you only add does not fail it: a name, a command or an option in the public
+API, an extra, or a test file for a new mutant. A new parameter has to be
+optional and come after the ones there are, as anything else breaks a caller.
+
+To run it locally:
 
 ```bash
 git worktree add /tmp/base origin/main
