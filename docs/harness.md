@@ -225,9 +225,15 @@ so a rule on `tool['arguments']['amount']` is checked against what the tool will
 use. This covers the fields of a dataclass or a Pydantic model, by the names the
 tool's schema gives them, and the earlier calls in `state`. What the model did
 write is shown as it wrote it. The history, the trajectory and a stream keep the
-call as the model made it. A `Decimal` is shown as a number, so that a rule can
-compare it. For a tool on someone else's server, an MCP server's say, the gate
-sees what is sent.
+call as the model made it. For a tool on someone else's server, an MCP server's
+say, the gate sees what is sent.
+
+A default is shown as the tool will get it, and a `Decimal` as a number, so that
+a rule can compare it. A Pydantic model's own serialisers do not run, so one that
+masks a value does not hide it here; use a `SecretStr` or `repr=False` for that.
+Rows in a set, or in a list that a class may have sorted, are found by what the
+model wrote. Where that does not tell them apart, they are built a second time to
+compare them, which runs a `default_factory` again.
 
 Some defaults are not shown:
 

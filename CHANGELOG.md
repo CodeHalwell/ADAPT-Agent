@@ -36,7 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of 100. Nor did a rule such as `tool['arguments']['env'] == 'production'` fire on a tool
   whose default is production. The gate, an approver, an `ask` question, a paused call, a
   dry run and a rule about earlier calls now see the values the tool will use, those in a
-  dataclass or a Pydantic model included. A call approved on resume runs with the values
+  dataclass or a Pydantic model included. A model's own serialisers do not run for this,
+  so a value they would mask is shown. A call approved on resume runs with the values
   the person saw, or not at all. The history, the trajectory and the logs keep the call as
   the model made it. Check two kinds of rule: `amount > 500` no longer refuses a call only
   because the amount was left out, and `'amount' not in tool['arguments']` is no longer

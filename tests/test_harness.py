@@ -867,12 +867,10 @@ class StandIn:
     def model_validate(cls, value: dict[str, Any]) -> Any:
         return cls(**value)
 
-    def model_dump(self, include: Any = None, **options: Any) -> Any:
-        held = {name: getattr(self, name) for name in include or self.defaults}
-        return json.loads(json.dumps(held, default=lambda item: item.model_dump(**options)))
-
 
 class Server(StandIn):
+    """It has a JSON form of its own, which is not what a tool gets."""
+
     several = [SimpleNamespace(path=["place", 0]), SimpleNamespace(path=["area"]), "region"]
     defaults = {
         "env": "production",
@@ -880,7 +878,6 @@ class Server(StandIn):
         "api_key": "0123456789",
         "out": "kept back",
         "card": "4111 1234",
-        "cards": ["4111 1234"],
         "price": 5,
     }
     notes = {
@@ -890,10 +887,8 @@ class Server(StandIn):
         "out": {"exclude": True},
     }
 
-    def model_dump(self, include: Any = None, **options: Any) -> Any:
-        dumped = super().model_dump(include, **options)
-        own = {"card": "**** 1234", "cards": ["**** 1234"], "price": "5 pounds"}
-        return {**dumped, **{name: item for name, item in own.items() if name in dumped}}
+    def model_dump(self, **options: Any) -> Any:
+        return {**self.defaults, "card": "**** 1234", "price": "5 pounds"}
 
 
 class ServerWithClient(Server):
@@ -919,11 +914,10 @@ def handles(hint: Any, default: Any = None) -> Tool:
 @pytest.mark.parametrize("written", [{}, {"order": {}}, {"order": {"environment": None}}])
 def test_a_models_defaults_have_the_names_its_schema_gives_them(model: Any, written: Any) -> None:
     """A rule is written with the names the model is told. Under another one,
-    the default is not there to be checked. Nor can it compare a price that is
-    not a number, though a card stays masked as its model writes it."""
-    seen = {"environment": "production", "area": "north", "price": 5}
-    masked = {"card": "**** 1234", "cards": ["**** 1234"]}
-    assert shown_to_approver(handles(model, model()), written) == {"order": {**seen, **masked}}
+    the default is not there to be checked, nor is it if it is masked, or if a
+    price is not a number."""
+    seen = {"environment": "production", "area": "north", "card": "4111 1234", "price": 5}
+    assert shown_to_approver(handles(model, model()), written) == {"order": seen}
 
 
 def test_a_value_a_model_was_given_beyond_its_fields_is_shown() -> None:
@@ -1018,7 +1012,7 @@ def test_an_order_that_has_moved_is_shown_its_own_defaults_too() -> None:
             rows = super().model_validate(value).rows
             fresh = [setattr(row, "note", next(notes)) for row in rows if row.note == "none"]
             assert fresh
-            return cls(place=value["place"], rows=rows, fee=len(value["place"]))
+            return cls(place=value["place"].upper(), rows=rows, fee=len(value["place"]))
 
     class Orders(SortsItsRows):
         row = Order
@@ -1052,8 +1046,9 @@ def test_items_that_their_list_has_changed_are_shown_the_defaults_in_their_place
             order.rows[-1].sku, order.rows[-1].note = "another", "changed"
             return order
 
-    for written in ([{"sku": "a"}, {"sku": "b"}], [{"sku": "a"}, {"sku": "a"}]):
-        assert [row["note"] for row in rows_of(Renames, written)] == ["none", "changed"]
+    for skus in ("ab", "aa", "aab"):
+        seen = rows_of(Renames, [{"sku": sku} for sku in skus])
+        assert [row["note"] for row in seen] == ["none"] * (len(skus) - 1) + ["changed"]
 
 
 def test_an_item_that_a_model_adds_is_not_one_that_the_call_wrote() -> None:
@@ -1075,10 +1070,18 @@ def test_rows_with_an_id_made_for_each_are_shown_one_each() -> None:
     class Several(SortsItsRows):
         row = Numbered
 
+    class WithoutTheLast(Several):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            order = super().model_validate(value)
+            order.rows[-1].sku = "another"
+            return order
+
     ids = itertools.count(1)
     written = [{"sku": "b"}, {"sku": "a"}, {"sku": "a", "id": "given"}, {"sku": "a"}]
-    seen = rows_of(Several, written)
-    assert [row["id"] for row in seen][2] == "given" and len({row["id"] for row in seen}) == 4
+    for hint in (Several, WithoutTheLast):
+        seen = [row["id"] for row in rows_of(hint, written)]
+        assert seen[2] == "given" and len({*seen}) == 4
 
 
 class Pay(NamedTuple):
@@ -1092,9 +1095,6 @@ class Pays(StandIn):
 
     def __init__(self, **values: Any):
         super().__init__(**{name: Pay(*items) for name, items in values.items()})
-
-    def model_dump(self, include: Any = None, **options: Any) -> Any:
-        return {"pay": list(self.pay)}
 
 
 def test_the_defaults_of_a_named_tuple_are_shown() -> None:
@@ -1129,6 +1129,19 @@ def test_the_items_of_a_set_are_shown_with_their_defaults() -> None:
     )
 
 
+def test_an_item_that_its_list_has_only_once_is_shown_its_own_defaults() -> None:
+    class Once(StandIn):
+        defaults = {"rows": []}
+
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            rows = {Row(**row) for row in value["rows"]}
+            return cls(rows=sorted(rows, key=lambda row: row.quantity))
+
+    written = [{"sku": "a"}, {"sku": "a", "quantity": 100}, {"sku": "a", "quantity": 1}]
+    assert [row["quantity"] for row in rows_of(Once, written)] == [100, 100, 1]
+
+
 @dataclasses.dataclass(frozen=True)
 class Stock:
     sku: str = "a"
@@ -1141,9 +1154,13 @@ class Stock:
 
 def test_an_item_that_is_another_ones_double_is_shown_the_same_defaults() -> None:
     """A set has one of them. The last was shown the "b" that nobody had taken yet."""
-    written = [{"sku": "b"}, {"sku": "a", "place": "North"}, {"quantity": 1, "place": "north"}]
     full = {"sku": "a", "quantity": 1, "place": "north"}
-    assert rows_of(set[Stock], written) == [{**full, **row} for row in written]
+    bs = [{"sku": "b"}, {"sku": "b", "quantity": 2}, {"sku": "b", "quantity": 3}]
+    for written in (
+        [*bs, {"sku": "a"}, {"quantity": 1}],
+        [*bs[:1], {"sku": "a", "place": "North"}, {"quantity": 1, "place": "north"}],
+    ):
+        assert rows_of(set[Stock], written) == [{**full, **row} for row in written]
 
 
 def test_an_item_that_says_null_is_shown_its_own_defaults() -> None:
@@ -1159,17 +1176,134 @@ def test_an_item_that_says_null_is_shown_its_own_defaults() -> None:
     ]
 
 
-def test_an_item_whose_null_a_default_stood_in_for_is_the_one_in_its_place() -> None:
-    @dataclasses.dataclass
-    class Ticket:
-        seat: str | None = dataclasses.field(default_factory=lambda: f"seat {next(made)}")
-        id: int = dataclasses.field(default_factory=lambda: next(made))
+class Guest(StandIn):
+    """One for whom ``null`` is a seat like any other, and one whose is found then."""
 
-    made = itertools.count()
-    assert rows_of(list[Ticket], [{"seat": None}, {}]) == [
-        {"seat": "seat 0", "id": 1},
-        {"seat": "seat 2", "id": 3},
-    ]
+    defaults = {"name": "", "seat": None, "id": 0}
+
+    def __init__(self, **values: Any):
+        name, seat, number = values["name"].upper(), values.get("seat"), next(numbers)
+        seat = seat or (None if name == "BOB" else f"seat {number}")
+        super().__init__(**{**values, "name": name, "seat": seat, "id": number})
+
+
+class Guests(SortsItsRows):
+    row = Guest
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(rows=super().model_validate(value).rows[::-1])
+
+
+numbers = itertools.count()
+
+
+@pytest.mark.parametrize("last", [2, 3])
+def test_an_item_whose_null_a_default_stood_in_for_is_shown_that(last: int) -> None:
+    """It was taken for the one that has none, or could not be found."""
+    written = [{"name": "ann", "seat": None}, {"name": "bob"}, {"name": "cid", "seat": None}]
+    seen = rows_of(Guests, written[:last])
+    first = min(row["id"] for row in seen)
+    seats = [f"seat {first}", None, f"seat {first + 2}"]
+    full = [{**written[n], "seat": seats[n], "id": first + n} for n in range(last)]
+    assert seen == full
+
+
+def test_an_item_with_the_value_that_anothers_became_is_not_taken_for_it() -> None:
+    class InPence(StandIn):
+        defaults = {"price": 0, "fee": 0}
+
+        def __init__(self, **values: Any):
+            super().__init__(price=values["price"] * 100, fee=values["price"])
+
+    class Prices(Guests):
+        row = InPence
+
+    written = [{"price": 1}, {"price": 100}]
+    assert rows_of(Prices, written) == [{"price": 1, "fee": 1}, {"price": 100, "fee": 100}]
+
+
+@dataclasses.dataclass(frozen=True)
+class Seat:
+    """Each that is made is noted, as one may take a ticket from a roll."""
+
+    name: str
+    zone: int = 0
+    row: str | None = None
+    made: ClassVar[list[Any]] = []
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", self.name.strip())
+        object.__setattr__(self, "row", self.row and self.row.upper())
+        self.made.append(self)
+
+
+class Booking(StandIn):
+    defaults = {"rows": []}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        given = [{key: row[key] for key in row if row[key] is not None} for row in value["rows"]]
+        return cls(rows=[Seat(**{"row": f"{n}", **row}) for n, row in enumerate(given)])
+
+
+class FromTheBack(Booking):
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(rows=super().model_validate(value).rows[::-1])
+
+
+def test_seats_in_doubt_are_shown_as_they_are() -> None:
+    """Their names were converted, so they have to be made again to be told."""
+
+    class ByName(Booking):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            rows = super().model_validate(value).rows
+            return cls(rows=sorted(rows, key=lambda row: row.name))
+
+    in_place = [{"name": "ann "}, {"name": "ann ", "zone": 0}, {"name": "ann ", "zone": 1}]
+    assert [row["row"] for row in rows_of(Booking, in_place)] == ["0", "1", "2"]
+    not_in_place = [{"name": "bob ", "zone": 0}, {"name": "ann "}]
+    assert [row["row"] for row in rows_of(ByName, not_in_place)] == ["0", "1"]
+    two = [{"name": "bob "}, {"name": "ann "}, {"name": " ann"}]
+    assert sorted(row["row"] for row in rows_of(FromTheBack, two)) == ["0", "1", "2"]
+    vague = [{"name": "bob "}, {"name": "ann "}, {"name": "ann ", "row": "a"}]
+    assert [row["row"] for row in rows_of(FromTheBack, vague)] == ["0", "1", "a"]
+
+
+def test_the_rows_that_a_dataclass_has_sorted_are_shown_their_own_defaults() -> None:
+    @dataclasses.dataclass
+    class Largest:
+        rows: list[Row]
+
+        def __post_init__(self) -> None:
+            self.rows.sort(key=lambda row: -row.quantity)
+
+    written = [{"sku": "a", "quantity": 1}, {"sku": "b"}]
+    seen = shown_to_approver(handles(Largest), {"order": {"rows": written}})
+    assert seen["order"]["rows"] == [written[0], {"sku": "b", "quantity": 100}]
+
+
+@pytest.mark.parametrize(
+    "hint, written",
+    [
+        (set[Seat], [{"name": "ann"}]),
+        (set[Seat], [{"name": "ann"}, {"name": "ann", "zone": 0}, {"name": "bob"}]),
+        (FromTheBack, [{"name": "ann"}, {"name": "ann", "zone": 1}]),
+        (list[Seat], [{"name": "ann "}, {"name": "bob "}]),
+        (tuple[Seat, ...], [{"name": "ann "}, {"name": "bob "}]),
+        (Booking, [{"name": "ann"}, {"name": "ann", "row": None}]),
+        (Booking, [{"name": "ann ", "zone": 1}, {"name": "ann", "zone": 2}]),
+        (FromTheBack, [{"name": "ann"}, {"name": "ann"}, {"name": "bob", "zone": 1}]),
+    ],
+)
+def test_showing_a_call_does_not_make_its_items_again(hint: Any, written: Any) -> None:
+    """A default may be the next ticket from a roll, and the one after was lost."""
+    Seat.made.clear()
+    seen = rows_of(hint, written)
+    assert [row["zone"] for row in seen] == [row.get("zone", 0) for row in written]
+    assert len(Seat.made) == len(written)
 
 
 def test_an_item_that_cannot_be_found_is_shown_as_the_model_wrote_it() -> None:
@@ -1263,7 +1397,7 @@ def test_what_a_pydantic_model_does_to_its_values_does_not_mislead() -> None:
     full = [{"quantity": 100, **row} for row in written]
     root = [{"sku": "z", "quantity": 100}]
     # Nothing that is kept back, that is not in the schema or that is not text.
-    assert seen == {"order": {"rows": full, "bag": full[:2], "root": root, "card": "**** 1234"}}
+    assert seen == {"order": {"rows": full, "bag": full[:2], "root": root, "card": "4111 1234"}}
 
 
 @dataclasses.dataclass
@@ -1284,9 +1418,6 @@ class Listing:
 
 class Shop(StandIn):
     defaults = {"listing": Listing()}
-
-    def model_dump(self, include: Any = None, **options: Any) -> Any:
-        return {"listing": {"sku": "a", "made": 1}}
 
 
 def test_a_dataclass_of_pydantics_is_shown_by_the_names_of_its_schema() -> None:
@@ -1530,8 +1661,8 @@ class Reveals(StandIn):
 
     defaults = {"word": Masked(), "place": "north"}
 
-    def model_dump(self, include: Any = None, **options: Any) -> Any:
-        return {name: str(getattr(self, name)) for name in include or self.defaults}
+    def model_dump(self, **options: Any) -> Any:
+        return {name: str(getattr(self, name)) for name in self.defaults}
 
 
 @pytest.mark.parametrize(
@@ -1551,9 +1682,6 @@ def test_a_root_model_is_shown_as_what_it_holds() -> None:
     class Root(StandIn):
         __pydantic_root_model__ = True
         defaults = {"root": None}
-
-        def model_dump(self, include: Any = None, **options: Any) -> Any:
-            return self.root
 
     class Kept(Root):
         notes = {"root": {"repr": False}}
@@ -1585,13 +1713,13 @@ def run_once(made: Tool, arguments: dict[str, Any]) -> Any:
 class Mail(StandIn):
     """Stands in for a model that takes any iterable, which can be read once."""
 
-    defaults = {"to": (), "copies": ()}
+    defaults = {"to": (), "copies": (), "subject": "hello"}
 
     def __init__(self, **values: Any):
         super().__init__(**{name: iter(value) for name, value in values.items()})
 
-    def model_dump(self, include: Any = None, **options: Any) -> Any:
-        return {name: list(getattr(self, name)) for name in include or self.defaults}
+    def model_dump(self, **options: Any) -> Any:
+        return {name: list(getattr(self, name)) for name in self.defaults}
 
 
 def test_showing_a_call_does_not_use_up_what_the_tool_is_given() -> None:
@@ -1613,15 +1741,16 @@ def test_a_pydantic_models_own_code_does_not_run_to_show_a_call() -> None:
     class Post(pydantic.BaseModel):  # type: ignore[misc,name-defined]
         to: Iterable[str]
         word: pydantic.SecretStr = pydantic.SecretStr("hunter2")
-        cards: list[str] = ["4111 1234"]
+        card: str = "4111 1234"
 
         @pydantic.field_serializer("word", when_used="json")
         def reveal(self, word: Any) -> Any:
             return word.get_secret_value()
 
-        @pydantic.field_serializer("cards")
-        def mask(self, cards: list[str]) -> list[str]:
-            return ["**** " + card[-4:] for card in cards]
+        @pydantic.field_serializer("card")
+        def mask(self, card: str) -> str:
+            ran.append("mask")
+            return "**** " + card[-4:]
 
         @pydantic.computed_field  # type: ignore[prop-decorator]
         @property
@@ -1629,15 +1758,20 @@ def test_a_pydantic_models_own_code_does_not_run_to_show_a_call() -> None:
             ran.append("total")
             return 1
 
+        @pydantic.model_serializer(mode="wrap")
+        def write(self, own: Any) -> dict[str, Any]:
+            ran.append("write")
+            return {**own(self), "to": list(self.to)}
+
     def send(post: Any) -> list[str]:
         """Send a letter."""
-        return [*post.to, *post.cards]
+        return [*post.to, post.card]
 
     send.__annotations__["post"] = Post
     written = {"post": {"to": ["ann", "bob"]}}
-    assert run_once(tool(send), written) == ["ann", "bob", "4111 1234"] and ran == []
-    seen = {"post": {**written["post"], "cards": ["**** 1234"]}}
-    assert shown_to_approver(tool(send), written) == seen
+    assert run_once(tool(send), written) == ["ann", "bob", "4111 1234"]
+    seen = {"post": {**written["post"], "card": "4111 1234"}}
+    assert shown_to_approver(tool(send), written) == seen and ran == []
 
 
 def test_a_default_that_pydantic_has_in_its_own_way_is_not_shown_as_another() -> None:
