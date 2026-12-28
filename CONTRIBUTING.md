@@ -77,14 +77,14 @@ breaks the library is noticed without a commit), and as the gate of a release:
 | `frameworks` | One job per framework extra (`langgraph`, `pydantic-ai`, `crewai`, `openai-agents`, `claude-agent`, `google-adk`, `microsoft-agent-framework`), each `.[dev,<extra>]` at its latest release on Python 3.12, running the whole suite so the `test_real_*` files execute. |
 | `frameworks-floor` | The same, with each framework pinned to the minimum its extra declares. It is blocking: if you change a floor in `pyproject.toml`, this job is what validates it, and a red one means the declared floor is no longer true. |
 | `mutation` | `scripts/mutation_check.py` (below), as two jobs that check half of the mutants each. |
-| `held-out` | The base branch's tests against your change (below). |
 | `min-deps` | The suite on Python 3.11 with the core dependencies pinned to the floors `pyproject.toml` declares (`typing-extensions==4.5.0`, `pyyaml==6.0`). |
 | `docs` | `mkdocs build --strict`: a broken link or a page missing from the nav fails. |
 | `build` | Builds the sdist and wheel and runs `twine check --strict` on them. |
 | `wheel-smoke` | Installs the built wheel into a clean environment on Linux, macOS and Windows and runs the CLI for real: `evaluate`, `train --check`, `train --save-config`, `install skill`. |
 | `sdist` | Unpacks the built sdist with no checkout around it and runs the whole suite from it, so a file the tests read cannot be missing from the sdist. |
 
-Two more workflows sit beside it. `docs.yml` builds the site for a pull
+Three more workflows sit beside it. `held-out.yml` runs the base branch's tests
+against a pull request (below). `docs.yml` builds the site for a pull
 request that touches the docs (the built site is attached to the run) and
 publishes it to GitHub Pages after a release, if Pages is enabled.
 `codeql.yml` runs GitHub's static analysis on pushes, pull requests and weekly.
