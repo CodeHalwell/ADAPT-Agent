@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
+**Upgrading from 0.13.1:** nothing public was removed or renamed, and what 0.13.1 saved
+still loads. If you use the agent harness with policy rules or an approver, read
+*Security* first: they now see the default of any argument the model leaves out, so some
+rules decide differently. A run that 0.13.1 paused can still be approved, but it was
+saved without the defaults, so the person is not shown them. If `--fail-on-regression`
+fails your CI when nothing has changed, see the new option under *Added*.
+
 ### Added
 
 - **A regression gate for agents whose answers vary.** `adapt evaluate
@@ -4138,7 +4147,8 @@ package that actually installs and is usable end to end.
   optimization, adversarial defense, evaluation, observability, patches, and the
   `adapt-agent` CLI (`info` command).
 
-[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.11.0...v0.12.0
