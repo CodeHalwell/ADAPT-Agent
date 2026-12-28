@@ -43,13 +43,14 @@ import datetime
 import decimal
 import enum
 import inspect
+import itertools
 import json
 import math
 import re
 import types
 import typing
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from typing import (
     Annotated,
     Any,
@@ -1363,14 +1364,35 @@ class Room:
     """How much of a default there is still room to show, and how deep. The
     ``depth`` it is at is not its own, as it is the call that has it there."""
 
+    hide = True  # what is private, or a secret
+    names: Container[str] | None = None  # the only ones to look at, if any
+
     def __init__(self, depth: int = 0) -> None:
         self.left = _LONGEST_DEFAULT
-        self.deepest = depth + _DEEPEST_DEFAULT
+        self.deepest: float = depth + _DEEPEST_DEFAULT
 
     def has(self, size: int) -> bool:
         """Whether there is room for ``size`` more characters, which it takes."""
         self.left -= size
         return self.left >= 0
+
+
+class Whole(Room):
+    """Room for an item, to tell it from others: for the ``most`` values that a
+    call gives one, however long or deep, and for as many more as a default that
+    is shown has characters. What there is no room for takes none."""
+
+    hide = False
+
+    def __init__(self, most: int, names: Container[str] | None) -> None:
+        super().__init__()
+        # A value takes room twice: in its list or object, and on its own.
+        self.left = 2 * (self.left + most)
+        self.deepest = math.inf
+        self.names = names
+
+    def has(self, size: int) -> bool:
+        return 2 * size <= self.left and super().has(size)
 
 
 def filled(written: Any, made: Part, schema: Any, within: tuple[int, ...] = ()) -> Any:
@@ -1447,165 +1469,227 @@ def partners(written: list[Any], made: Part, inner: list[Part]) -> list[Part]:
         return [*inner, *[Part(None)] * len(written)][: len(written)]
     if not any(isinstance(item, (Mapping, list)) for item in written):
         return [Part(None)] * len(written)
-    items = Items(inner)
-    wrote = [items.given_by(item) for item in written]
+    items = Items(inner, [set(known_of(item)) for item in written])
     ordered = len(inner) == len(written) and not unordered
-    if ordered and (items.are_as(wrote) or in_their_places(written, wrote, items)):
+    if ordered and (items.are_as(items.wrote) or in_their_places(written, items)):
         return inner
-    found = each_found(wrote, items) or found_again(written, wrote, items, ordered)
+    found = each_found([*map(items.with_all, items.wrote)], len(inner))
+    found = found or certain(written, [*map(items.with_all, items.basics)], len(inner))
+    found = found or found_again(written, items, ordered)
     rest = iter(sorted(items.everyone - {*found.values()}) if ordered else ())
     spots = [found[n] if n in found else next(rest, None) for n in range(len(written))]
     return [Part(None) if spot is None else inner[spot] for spot in spots]
 
 
 class Items:
-    """What the items of a list became, to be found by the values they have,
-    shown or not."""
+    """What the items of a list became, to be found by what is known of them,
+    shown or not (see :func:`known_of`).
 
-    def __init__(self, inner: list[Part]) -> None:
-        self.held = [set(values_in(plain(part, Room(), hide=False))) for part in inner]
-        self.names = {where for values in self.held for where, _ in values}
+    ``said`` is what is known of each as it was written. Only the names in it are
+    looked at, unless ``whole``: then it is all that the items have too."""
+
+    def __init__(self, inner: list[Part], said: list[set[Any]], whole: bool = False) -> None:
+        self.inner, self.said = inner, said
+        self.most = max(map(len, said))
+        given = {key for values in said for name, *_ in values for key in name}
+        self.looks = (given, None) if whole else (given,)
         kinds = dict.fromkeys(type(part.value) for part in inner)
         self.kinds = [kind for kind in kinds if converts(kind)]
-        self.everyone = {*range(len(inner))}
+        self.held = [self.known(part) for part in inner]
+        self.everyone = frozenset(range(len(inner)))
         self.holders: dict[Any, set[int]] = {}
         for spot, values in enumerate(self.held):
             for each in values:
                 self.holders.setdefault(each, set()).add(spot)
+        self.names = {name for name, *_ in self.holders}
+        self.found: dict[frozenset[Any], frozenset[int]] = {}
+        # Of the same places there is one set, not one for each item that may be there.
+        self.sets: dict[frozenset[int], frozenset[int]] = {}
+        rarest = sorted(self.holders, key=lambda each: len(self.holders[each]))
+        self.ranks = {each: n for n, each in enumerate(rarest)}
+        self.narrowed: dict[Any, Any] = {}
+        # A ``null`` that none of these has is one that a default stood in for.
+        self.wrote = [
+            {each for each in values if each in self.holders or each[1] is not None}
+            for values in said
+        ]
+        # Their class may drop a name, or sort a list in an item, and a set has no order.
+        self.basics = [
+            {each for each in values if each[0] in self.names and len(each) == 2}
+            for values in self.wrote
+        ]
 
-    def given_by(self, item: Any) -> set[Any]:
-        """The values that ``item`` gives, but for those under a name that none of
-        these has, and for a ``null`` that a default stands in for in all."""
-        return {
-            each
-            for each in values_in(item)
-            if each in self.holders or (each[0] in self.names and each[1] is not None)
-        }
+    def known(self, part: Part) -> set[Any]:
+        """What is known of an item: its class, and what it has. What is under a
+        name that was written comes first, as there may not be room for all."""
+        looks = (plain(part, Whole(self.most, names)) for names in self.looks)
+        has = {each for look in looks for each in known_of(look)}
+        return {((type,), type(part.value)), *has}
+
+    def made_again(self, item: Any) -> list[set[Any]]:
+        """All that is known of ``item`` once it is converted again, what it gives
+        and the defaults: for each class of these that takes it."""
+        made = []
+        for kind in self.kinds:
+            with contextlib.suppress(Exception):
+                made.append(self.known(Part(coerce(kind, item))))
+        return made or [set(known_of(item))]
+
+    def matched(self, item: Any, wrote: set[Any]) -> tuple[frozenset[int], frozenset[int]]:
+        """Where ``item``, which says ``wrote``, may be once it is converted again:
+        by all that is then the same for one of these, or if none has all that,
+        by what it says; and by that alone."""
+        same, says = [], []
+        for own in self.made_again(item):
+            values = converted(wrote, own, self.names)
+            says.append(self.with_all(values))
+            same.append(self.with_all({*values, *(each for each in own if each in self.holders)}))
+        return self.with_any(same) or self.with_any(says), self.with_any(says)
+
+    def with_any(self, spots: list[frozenset[int]]) -> frozenset[int]:
+        """The places that are in any of ``spots``."""
+        key = frozenset(spots)
+        if key not in self.found:
+            self.found[key] = self.one_of(frozenset[int]().union(*key))
+        return self.found[key]
+
+    def one_of(self, spots: frozenset[int]) -> frozenset[int]:
+        return self.sets.setdefault(spots, spots)
 
     def are_as(self, wrote: list[set[Any]]) -> bool:
         """Whether each has all the values that the one in its place gives."""
         return all(map(set.issubset, wrote, self.held))
 
-    def with_all(self, values: Iterable[Any]) -> set[int]:
-        """Where those are that have all of ``values``."""
-        spots = sorted((self.holders.get(each, set()) for each in values), key=len)
-        return set.intersection(*spots) if spots else self.everyone
+    def with_all(self, values: Iterable[Any]) -> frozenset[int]:
+        """Where those are that have all of ``values``. It begins with the values
+        that the fewest have, and what is left after each of them is kept, as it
+        may take many of them to tell one of many items from the rest."""
+        key = frozenset(values)
+        if key not in self.found:
+            there = key <= self.ranks.keys()
+            spots, further = self.everyone if there else frozenset[int](), self.narrowed
+            rest = sorted(key, key=self.ranks.__getitem__, reverse=True) if there else []
+            while rest and len(spots) > 32:
+                each = rest.pop()
+                if each not in further:
+                    further[each] = spots & self.holders[each], {}
+                spots, further = further[each]
+            spots = spots.intersection(*map(self.holders.__getitem__, rest))
+            self.found[key] = self.one_of(spots)
+        return self.found[key]
 
 
-def in_their_places(written: list[Any], wrote: list[set[Any]], items: Items) -> bool:
+def in_their_places(written: list[Any], items: Items) -> bool:
     """Whether a list is in the order it was written in for certain, though its
     class converted some of the values.
 
     The names of those do not count, nor does a ``null``, as a default may stand
-    in for it. By the rest, each item is where it was and can be nowhere else, or
-    only where another is that is written alike."""
-    changed = {each[0] for values in wrote for each in values if each not in items.holders}
+    in for it."""
+    changed = {each[0] for values in items.basics for each in values if each not in items.holders}
     kept = [
-        {each for each in values if each[0] not in changed and each[1] is not None}
-        for values in wrote
+        items.with_all(each for each in values if each[0] not in changed and each[1] is not None)
+        for values in items.basics
     ]
-    return all(
-        items.with_all(values) == {*places} and len({repr(written[n]) for n in places}) == 1
-        for values, places in places_of(kept).items()
+    found = certain(written, kept, len(kept))
+    return bool(found) and all(n == spot for n, spot in found.items())
+
+
+def certain(written: list[Any], could_be: list[frozenset[int]], many: int) -> dict[int, int]:
+    """:func:`each_found`, if each item can be nowhere else, or only where another
+    is that is written alike."""
+    alone = all(
+        len(spots) == len(places) and len({repr(written[n]) for n in places}) == 1
+        for spots, places in places_of(could_be).items()
     )
+    return each_found(could_be, many) if alone else {}
 
 
-def each_found(wrote: list[set[Any]], items: Items) -> dict[int, int]:
-    """Where each item is, by its place, if there is one for each that has all
-    the values it gives, ``wrote``. Those are what the tool gets, whichever is
-    whose. If there are not as many as there were, two may have become one, and
-    each has to be the only one it can be. Otherwise, none is found."""
-    alike = places_of(wrote)
-    could_be = {values: items.with_all(values) for values in alike}
-    if len(items.held) != len(wrote):
-        sure = all(len(spots) == 1 for spots in could_be.values())
-        return {n: min(could_be[each]) for each in alike for n in alike[each]} if sure else {}
+def each_found(could_be: list[frozenset[int]], many: int) -> dict[int, int]:
+    """Where each item is, if there is one for each among the places where it
+    ``could_be``, of which there are ``many``. Those are what the tool gets,
+    whichever is whose. If there are not as many as there were, two may have
+    become one, and each has to be the only one it can be. Otherwise, none is found."""
+    fewer = many != len(could_be)
+    if fewer and any(len(spots) != 1 for spots in could_be):
+        return {}
+    found = some_found(could_be, share=fewer)
+    return found if len(found) == len(could_be) else {}
+
+
+def some_found(could_be: list[frozenset[int]], share: bool) -> dict[int, int]:
+    """Where the items are that can be told from the places where each
+    ``could_be``. Those that could be the fewest go first, and two ``share`` a
+    place only where they have to."""
     found: dict[int, int] = {}
-    free = set(items.everyone)
-    for values in sorted(alike, key=lambda values: len(could_be[values])):
-        spots = sorted(could_be[values] & free)[: len(alike[values])]
-        found.update(zip(alike[values], spots, strict=False))
-        free.difference_update(spots)
-    return found if len(found) == len(wrote) else {}
+    taken: set[int] = set()
+    alike = places_of(could_be)
+    for spots in sorted(filter(None, alike), key=len):
+        free = sorted(spots - taken)[: len(alike[spots])]
+        taken.update(free)
+        rest = itertools.repeat(min(spots)) if share else ()
+        found.update(zip(alike[spots], itertools.chain(free, rest), strict=False))
+    return found
 
 
-def places_of(wrote: list[set[Any]]) -> dict[frozenset[Any], list[int]]:
-    """Each set of values in ``wrote``, and the places of the items that give it."""
+def places_of(sets: Iterable[Iterable[Any]]) -> dict[frozenset[Any], list[int]]:
+    """Each of ``sets`` that is another, with the places where it is."""
     places: dict[frozenset[Any], list[int]] = {}
-    for n, values in enumerate(wrote):
+    for n, values in enumerate(sets):
         places.setdefault(frozenset(values), []).append(n)
     return places
 
 
-def values_in(item: Any, where: tuple[Any, ...] = ()) -> Iterator[tuple[tuple[Any, ...], Any]]:
-    """Each plain value in JSON data, however deep, after the names that lead to
-    it. A place in a list is not named, as it may be another by now."""
+def known_of(
+    item: Any, where: tuple[Any, ...] = (), spot: tuple[int, ...] = ()
+) -> Iterator[tuple[Any, ...]]:
+    """What JSON data says: each plain value, however deep, after the names that
+    lead to it, how many items a list has, and where there is an object. An empty
+    one has a ``null`` in it, as it too may be filled in. What is in a list is
+    there twice, the second time with its places, as its class may have sorted it."""
+    name, value = where, item
     if isinstance(item, Mapping):
-        for key, value in item.items():
-            yield from values_in(value, (*where, key))
+        name, value = (*where, dict), True
+        for key, each in (item or {dict: None}).items():
+            yield from known_of(each, (*where, key), spot)
     elif isinstance(item, list):
-        for value in item:
-            yield from values_in(value, (*where, None))
-    else:
-        yield where, item
+        name, value = (*where, len), len(item)
+        for n, each in enumerate(item):
+            yield from known_of(each, (*where, None), (*spot, n))
+    elif isinstance(item, bool):
+        name = (*where, bool)
+    yield name, value
+    if spot:
+        yield name, value, spot
 
 
 def converts(kind: type) -> bool:
     return dataclasses.is_dataclass(kind) or callable(getattr(kind, "model_validate", None))
 
 
-def on_its_own(item: Any, kinds: Iterable[type]) -> set[Any]:
-    """All the values that ``item`` has once the first of ``kinds`` to take it has
-    converted it: those it gives, and the defaults."""
-    for kind in kinds:
-        with contextlib.suppress(Exception):
-            return set(values_in(plain(Part(coerce(kind, item)), Room(), hide=False)))
-    return set(values_in(item))
+def converted(wrote: set[Any], full: set[Any], names: set[Any]) -> set[Any]:
+    """What an item says, ``wrote``, as it is in ``full``, all that is known of
+    it: the same where it has not changed, and otherwise whatever is under its
+    name. A value whose name is not there is left as it was if another item has
+    the name, one of ``names``. A ``null`` that a default stood in for is not
+    there at all, nor are the places in a list. Its class is there."""
+    given = {each for each in wrote if len(each) == 2 and (each in full or each[1] is not None)}
+    changed = {(type,), *(name for name, _ in given - full)}
+    elsewhere = names - {name for name, *_ in full}
+    lost = {each for each in given if each[0] in elsewhere}
+    return given & full | {each for each in full if len(each) == 2 and each[0] in changed} | lost
 
 
-def converted(wrote: set[Any], full: set[Any]) -> set[Any]:
-    """The values that an item gives, ``wrote``, as they are in ``full``, all
-    that it has: the same where they have not changed, and otherwise whatever is
-    under their name. One whose name is not there is left as it was, and a
-    ``null`` that a default stood in for is not there at all."""
-    wrote = {each for each in wrote if each in full or each[1] is not None}
-    changed, there = {where for where, _ in wrote - full}, {where for where, _ in full}
-    lost = {each for each in wrote if each[0] not in there}
-    return wrote & full | {each for each in full if each[0] in changed} | lost
-
-
-def found_again(
-    written: list[Any], wrote: list[set[Any]], items: Items, ordered: bool
-) -> dict[int, int]:
-    """Where each item is, by all that it has once it is converted again."""
-    full = [on_its_own(item, items.kinds) for item in written]
-    known = list(map(converted, wrote, full))
-    if ordered and items.are_as(known):
-        return {n: n for n in range(len(known))}
-    return each_found(known, items) or matched(known, full, items, share=not ordered)
-
-
-def matched(
-    known: list[set[Any]], full: list[set[Any]], items: Items, share: bool
-) -> dict[int, int]:
-    """Where the items are if :func:`each_found` finds no place for each: one
-    that has all its ``known`` values, and as many as can be of its ``full``
-    ones. An item that could be the fewest goes first, and two ``share`` one only
-    where they must."""
-    alike = places_of(known)
-    could_be = {values: items.with_all(values) for values in alike}
-    found: dict[int, int] = {}
-    free = set(items.everyone)
-    for values in sorted(alike, key=lambda values: len(could_be[values])):
-        for n in alike[values]:
-            spots = could_be[values]
-            for each in sorted(full[n] - values, key=repr):
-                spots = spots & items.holders.get(each, set()) or spots
-            spots = spots & free or (spots if share else set())
-            if spots:
-                found[n] = min(spots)
-                free.discard(found[n])
-    return found
+def found_again(written: list[Any], given: Items, ordered: bool) -> dict[int, int]:
+    """Where each item is, once it is converted again, by all that is then known
+    of these, and not only what was ``given``. If there is not one for each, their
+    list has changed or dropped some, and those found are the ones they could be."""
+    items = Items(given.inner, given.said, whole=True)
+    matched = {}
+    for n, *others in places_of(items.said).values():
+        matched.update(dict.fromkeys((n, *others), items.matched(written[n], items.wrote[n])))
+    best, says = ([matched[n][by] for n in range(len(written))] for by in (0, 1))
+    many = len(items.held)
+    return each_found(best, many) or each_found(says, many) or some_found(best, share=not ordered)
 
 
 def parts(made: Part) -> dict[str, Part] | list[Part] | None:
@@ -1703,32 +1787,44 @@ def shown(inner: Mapping[str, Part], within: tuple[int, ...] = ()) -> dict[str, 
     return items
 
 
-def plain(part: Part, room: Room, within: tuple[int, ...] = (), hide: bool = True) -> Any:
+def plain(part: Part, room: Room, within: tuple[int, ...] = ()) -> Any:
     """A value as JSON data, as a call would give it, with ``_UNSHOWN`` for what
     is private, for what it is itself ``within``, for what there is no ``room``
-    for and for an object that cannot be looked into. Without ``hide``, what is
-    private is there too."""
+    for and for an object that cannot be looked into. In a room that does not
+    ``hide`` it, what is private is there too."""
     with contextlib.suppress(Exception):
         part = unwrapped(part)
         value = part.value
-        closed = (hide and part.private) or id(value) in within or len(within) > room.deepest
+        closed = (room.hide and part.private) or id(value) in within or len(within) > room.deepest
         if closed or not room.has(len(value) if isinstance(value, _COLLECTIONS) else 1):
             return _UNSHOWN
-        return looked_into(part, room, (*within, id(value)), hide)
+        return looked_into(part, room, (*within, id(value)))
     return _UNSHOWN
 
 
-def looked_into(part: Part, room: Room, within: tuple[int, ...], hide: bool) -> Any:
+def looked_into(part: Part, room: Room, within: tuple[int, ...]) -> Any:
     """What a value holds, or the value if it holds no others, for :func:`plain`."""
     inner = parts(part)
     if inner is None:
         item = scalar(part.value)
+        if not room.hide:
+            return in_itself(part.value, room, within) if item == _UNSHOWN else item
         return item if room.has(len(str(item))) else _UNSHOWN
     if isinstance(inner, dict):
-        items = {key: plain(each, room, within, hide) for key, each in inner.items()}
-        return {key: item for key, item in items.items() if not (hide and hidden(key, item))}
-    listed = [plain(each, room, within, hide) for each in inner]
-    return as_listed(part.value, listed) if hide else listed
+        names = room.names or inner
+        items = {
+            key: plain(each, room, within) if key in names else _UNSHOWN
+            for key, each in inner.items()
+        }
+        return {key: item for key, item in items.items() if not (room.hide and hidden(key, item))}
+    return as_listed(part.value, [plain(each, room, within) for each in inner], room.hide)
+
+
+def in_itself(value: Any, room: Room, within: tuple[int, ...]) -> Any:
+    """What tells an object from others whose text is not shown: the secret, of
+    one that masks it as a ``SecretStr`` does, or its text without an address."""
+    secret = getattr(type(value), "get_secret_value", None)
+    return plain(Part(secret(value)), room, within) if secret else _ADDRESS.sub("", str(value))
 
 
 def scalar(value: Any) -> Any:
@@ -1748,13 +1844,13 @@ def scalar(value: Any) -> Any:
     return to_jsonable(value) if simple else str(value)
 
 
-def as_listed(value: Any, items: list[Any]) -> list[Any]:
-    """``items``, those of ``value``, as they are shown: ``...`` for one of a
-    named tuple that is :func:`hidden`, and sorted for a set, as its own order
-    is not the same after a restart."""
+def as_listed(value: Any, items: list[Any], hide: bool) -> list[Any]:
+    """``items``, those of ``value``, as they are shown: sorted for a set, as its
+    own order is not the same after a restart, and with ``hide``, ``...`` for one
+    of a named tuple that is :func:`hidden`."""
     if isinstance(value, (set, frozenset)):
         return sorted(items, key=json.dumps)
-    names = item_names(value) or [""] * len(items)
+    names = (item_names(value) if hide else ()) or [""] * len(items)
     return [
         "..." if name and hidden(name, item) else item
         for name, item in zip(names, items, strict=True)

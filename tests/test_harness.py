@@ -17,6 +17,7 @@ import enum
 import itertools
 import json
 import logging
+import re
 import time
 import uuid
 from collections import deque
@@ -1135,11 +1136,13 @@ def test_an_item_that_its_list_has_only_once_is_shown_its_own_defaults() -> None
 
         @classmethod
         def model_validate(cls, value: dict[str, Any]) -> Any:
-            rows = {Row(**row) for row in value["rows"]}
+            rows = {Row(**row) for row in value["rows"] if row["sku"] != "gone"}
             return cls(rows=sorted(rows, key=lambda row: row.quantity))
 
     written = [{"sku": "a"}, {"sku": "a", "quantity": 100}, {"sku": "a", "quantity": 1}]
     assert [row["quantity"] for row in rows_of(Once, written)] == [100, 100, 1]
+    gone = {"sku": "gone", "quantity": 5}
+    assert [row["quantity"] for row in rows_of(Once, [*written, gone])] == [100, 100, 1, 5]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1270,6 +1273,317 @@ def test_seats_in_doubt_are_shown_as_they_are() -> None:
     assert sorted(row["row"] for row in rows_of(FromTheBack, two)) == ["0", "1", "2"]
     vague = [{"name": "bob "}, {"name": "ann "}, {"name": "ann ", "row": "a"}]
     assert [row["row"] for row in rows_of(FromTheBack, vague)] == ["0", "1", "a"]
+
+
+@dataclasses.dataclass
+class Ring:
+    """Its size comes from its corners, of which it adds the first at the end."""
+
+    corners: list[int]
+    size: int = 0
+
+    def __post_init__(self) -> None:
+        self.corners = [*self.corners, self.corners[0]]
+        self.size = self.size or int("".join(map(str, self.corners)))
+
+
+@dataclasses.dataclass
+class Trip:
+    stops: list[dict[str, Any]]
+    size: int = 0
+
+    def __post_init__(self) -> None:
+        self.size = self.size or sum(ord(stop["town"]) * stop["nights"] for stop in self.stops)
+
+
+@dataclasses.dataclass
+class Answer:
+    sure: Any
+    size: int = 0
+
+    def __post_init__(self) -> None:
+        self.size = self.size or (2 if self.sure is True else 1)
+
+
+class Boxes(StandIn):
+    """It takes a name that it does not keep, as one that a field had before."""
+
+    defaults = {"sku": "", "size": 0}
+
+    def __init__(self, **values: Any):
+        packs = values.pop("packs", 1)
+        super().__init__(**{"size": packs * 6, **values})
+
+
+class Flipped(StandIn):
+    defaults = {"name": "", "path": [], "size": 0}
+
+    def __init__(self, **values: Any):
+        name, path = values["name"].upper(), values["path"][::-1]
+        super().__init__(name=name, path=path, size=ord(name))
+
+
+@pytest.mark.parametrize(
+    "kind, written, sizes",
+    [
+        (Ring, [{"corners": [2, 1]}, {"corners": [1, 2]}], [212, 121]),
+        (Ring, [{"corners": [1]}, {"corners": [1, 1]}], [11, 111]),
+        (Answer, [{"sure": 1}, {"sure": True}], [1, 2]),
+        (Boxes, [{"sku": "a", "packs": 1}, {"sku": "a", "packs": 2}], [6, 12]),
+        (Flipped, [{"name": "a", "path": [1, 2]}, {"name": "b", "path": [2, 1]}], [65, 66]),
+        (
+            Trip,
+            [
+                {"stops": [{"town": "A", "nights": 1}, {"town": "B", "nights": 2}]},
+                {"stops": [{"town": "A", "nights": 2}, {"town": "B", "nights": 1}]},
+            ],
+            [197, 196],
+        ),
+    ],
+)
+@pytest.mark.parametrize("sign", [1, -1])
+def test_rows_that_differ_only_in_how_it_is_put_are_shown_their_own_size(
+    kind: Any, written: Any, sizes: Any, sign: int
+) -> None:
+    """The values were the same, though not in their order, their number or which
+    of them go together, and each row was shown the size of the other."""
+
+    class BySize(StandIn):
+        defaults = {"rows": []}
+
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            rows = [kind(**row) for row in value["rows"]]
+            return cls(rows=sorted(rows, key=lambda row: sign * row.size))
+
+    assert [row["size"] for row in rows_of(BySize, written)] == sizes
+
+
+class Secret:
+    """Masks what it holds, as Pydantic's ``SecretStr`` does."""
+
+    def __init__(self, held: str):
+        self.held = held
+
+    def __str__(self) -> str:
+        return "**********"
+
+    def __repr__(self) -> str:
+        return f"Secret('{self}')"
+
+    def get_secret_value(self) -> str:
+        return self.held
+
+
+class Parcels(StandIn):
+    """Its rows are numbered as they are made, and then turned round."""
+
+    defaults = {"rows": []}
+    numbers: ClassVar[Any] = None
+
+    class Parcel(StandIn):
+        #: More than there is room for, before all that a call gives.
+        codes = tuple({"code": n} for n in range(10_000))
+        defaults = {"codes": codes, "sku": "", "box": {"wide": 1}, "crate": None}
+        defaults |= {"key": None, "rule": None, "tag": None, "what": None, "last": 0, "number": 0}
+        defaults |= {"marks": ()}
+
+        def __init__(self, **values: Any):
+            values.pop("remark", None)
+            super().__init__(**{"number": next(Parcels.numbers), **values})
+            self.sku = self.sku.upper()
+            self.key = Secret(self.key) if self.key else None
+            self.rule = re.compile(self.rule) if self.rule else None
+            self.tag = Opaque() if self.tag else None
+            self.marks = set(self.marks)
+            self.crate = self.crate if self.crate is None else {"high": 1, **self.crate}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        Parcels.numbers = itertools.count(1)
+        return cls(rows=[cls.Parcel(**row) for row in value["rows"]][::-1])
+
+
+def within(item: Any, depth: int) -> Any:
+    return {"in": within(item, depth - 1)} if depth else item
+
+
+@pytest.mark.parametrize(
+    "one, two",
+    [
+        ({"what": "x" * 20_000, "last": 1}, {"what": "x" * 20_000, "last": 2}),
+        ({"what": "x" * 20_000 + "1"}, {"what": "x" * 20_000 + "2"}),
+        ({"what": [0] * 30_000 + [1]}, {"what": [0] * 30_000 + [2]}),
+        ({"what": within(1, 20)}, {"what": within(2, 20)}),
+        ({"what": [{}, []]}, {"what": [[], {}]}),
+        ({"box": {}}, {}),
+        ({"crate": {}}, {}),
+        ({"key": "a"}, {"key": "b"}),
+        ({"marks": ["b", "a"]}, {"marks": ["c", "b"]}),
+        ({"remark": "a", "last": 1}, {"remark": "a", "last": 2}),
+    ],
+)
+def test_rows_are_told_apart_by_all_that_a_call_gives(one: Any, two: Any) -> None:
+    """After a long text or a long default, no more was looked at, and each was
+    shown the number of the other. Neither is made again to find that out."""
+    assert [row["number"] for row in rows_of(Parcels, [one, two])] == [1, 2]
+    assert next(Parcels.numbers) == 3
+
+
+@pytest.mark.parametrize(
+    "one, two",
+    [
+        ({"sku": "a", "last": 1}, {"sku": "a", "last": 2}),
+        ({"rule": "a"}, {"rule": "b"}),
+        ({"tag": "a", "last": 1}, {"tag": "a", "last": 2}),
+    ],
+)
+def test_rows_made_again_are_told_apart_by_all_there_is_of_them(one: Any, two: Any) -> None:
+    """After a long default, by what an object says of itself if that has no
+    text, and not by an address."""
+    assert [row["number"] for row in rows_of(Parcels, [one, two])] == [1, 2]
+
+
+class Cash(StandIn):
+    """It drops a name that it does not know."""
+
+    defaults = {"sku": "", "till": ""}
+
+    def __init__(self, **values: Any):
+        super().__init__(**{name: values[name] for name in self.defaults if name in values})
+
+
+class Cheque(StandIn):
+    """It keeps any name."""
+
+    defaults = {"sku": "", "till": ""}
+
+
+class Card(StandIn):
+    defaults = {"sku": "", "bank": 0, "size": 0}
+
+    def __init__(self, **values: Any):
+        super().__init__(**{**values, "sku": values["sku"].upper()})
+        self.size = self.bank
+
+
+def turned(kind_of: Any) -> Any:
+    class Turned(StandIn):
+        defaults = {"rows": []}
+
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            return cls(rows=[kind_of(row)(**row) for row in value["rows"]][::-1])
+
+    return Turned
+
+
+@pytest.mark.parametrize("other", [Cash, Cheque])
+@pytest.mark.parametrize("kind, name, sizes", [(Boxes, "packs", [6, 12]), (Card, "bank", [1, 2])])
+def test_a_row_that_two_classes_would_take_may_be_of_either(
+    kind: Any, name: str, sizes: list[int], other: Any
+) -> None:
+    """The last is of a class that would take the others too, and it comes first."""
+    either = turned(lambda row: other if "till" in row else kind)
+    written = [{"sku": "a", name: 1}, {"sku": "a", name: 2}, {"sku": "a", "till": "b"}]
+    assert [row.get("size") for row in rows_of(either, written)] == [*sizes, None]
+
+
+def test_a_row_is_not_one_without_a_name_that_it_gives() -> None:
+    either = turned(lambda row: Card if "bank" in row else Cash)
+    written = [{"sku": "a", "bank": 1}, {"sku": "a"}]
+    assert [row.get("size") for row in rows_of(either, written)] == [1, None]
+
+
+def test_one_of_many_rows_is_told_apart_by_all_that_it_gives_together() -> None:
+    names = "abcdefg"
+    written = [{"what": {name: n >> k & 1 for k, name in enumerate(names)}} for n in range(128)]
+    assert [row["number"] for row in rows_of(Parcels, written)] == [*range(1, 129)]
+    assert next(Parcels.numbers) == 129
+
+
+def test_rows_that_are_alike_are_made_again_only_once() -> None:
+    written = [{"sku": "a"}, {"sku": "b"}] * 3
+    assert [row["number"] % 2 for row in rows_of(Parcels, written)] == [1, 0] * 3
+    assert next(Parcels.numbers) == 9  # six, and one more of each
+
+
+def test_a_default_that_is_too_long_is_not_looked_through() -> None:
+    """A row that gives its codes has them compared, and not those of another."""
+    looked = []
+
+    class Codes(list[int]):
+        def __iter__(self) -> Any:
+            looked.append(len(self))
+            return super().__iter__()
+
+    class Listed(Parcels):
+        class Parcel(Parcels.Parcel):
+            defaults = {**Parcels.Parcel.defaults, "codes": Codes(range(11_000))}
+
+    written = [{"codes": [1], "last": 1}, {"last": 2}, {"last": 3}]
+    assert [row["number"] for row in rows_of(Listed, written)] == [1, 2, 3]
+    assert next(Parcels.numbers) == 4 and not looked
+
+
+@pytest.mark.parametrize(
+    "written, ids",
+    [
+        ([{"sku": "a", "id": 6}, {"sku": "a"}, {"sku": "b"}, {"sku": "b", "id": 7}], [6, 2, 3, 7]),
+        (
+            [
+                {"sku": "a", "packs": 1},
+                {"sku": "a", "packs": 2},
+                {"sku": "b"},
+                {"sku": "c", "id": 7},
+            ],
+            [1, 2, 3, 7],
+        ),
+    ],
+)
+def test_a_number_that_another_row_has_by_now_does_not_mislead(written: Any, ids: Any) -> None:
+    """Made again, a row had the number that another was given."""
+    numbers = itertools.count(1)
+
+    class Numbered(Boxes):
+        defaults = {"sku": "", "size": 0, "id": 0}
+
+        def __init__(self, **values: Any):
+            super().__init__(**{"id": next(numbers), **values, "sku": values["sku"].upper()})
+
+    assert [row["id"] for row in rows_of(turned(lambda row: Numbered), written)] == ids
+
+
+def test_a_row_that_may_be_one_of_several_is_not_taken_for_the_first() -> None:
+    """It gives the number that the second has by default."""
+    numbers = itertools.count(1)
+
+    class Ticket(Boxes):
+        defaults = {"size": 0, "id": 0}
+
+        def __init__(self, **values: Any):
+            super().__init__(**{"id": next(numbers), **values})
+
+    written = [{"packs": 1, "id": 2}, {"packs": 2}, {"packs": 2}]
+    assert [row["size"] for row in rows_of(turned(lambda row: Ticket), written)] == [6, 12, 12]
+
+
+def test_a_row_of_another_class_than_it_could_be_is_found_by_what_it_says() -> None:
+    class Transfer(StandIn):
+        defaults = {"number": "", "fee": 2}
+
+        def __init__(self, **values: Any):
+            super().__init__(number=values.get("number", "none").strip())
+
+    class Coins(StandIn):
+        defaults = {"till": "", "fee": 0}
+
+        def __init__(self, **values: Any):
+            super().__init__(till=values["till"], fee=ord(values["till"]))
+
+    either = turned(lambda row: Coins if "till" in row else Transfer)
+    written = [{"till": "a"}, {"till": "b"}, {"number": "1 "}]
+    assert [row["fee"] for row in rows_of(either, written)] == [97, 98, 2]
 
 
 def test_the_rows_that_a_dataclass_has_sorted_are_shown_their_own_defaults() -> None:

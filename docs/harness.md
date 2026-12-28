@@ -233,7 +233,8 @@ a rule can compare it. A Pydantic model's own serialisers do not run, so one tha
 masks a value does not hide it here; use a `SecretStr` or `repr=False` for that.
 Rows in a set, or in a list that a class may have sorted, are found by what the
 model wrote. Where that does not tell them apart, they are built a second time to
-compare them, which runs a `default_factory` again.
+compare them, which runs a `default_factory` again. Any that this cannot tell apart
+either are taken in the order the model wrote them.
 
 Some defaults are not shown:
 
