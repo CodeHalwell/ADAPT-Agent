@@ -230,9 +230,10 @@ score ([details](evals.md#what-counts-as-transient)).
 | `--fail-on-error` | Exit `4` if any row errored (the agent raised, or a metric failed). |
 | `--fail-on-incomplete` | Exit `5` if any row was dropped as transient, i.e. the score covers part of the dataset. |
 | `--baseline RESULTS.json` | Compare with a previous `--output` file: per-metric deltas, rows that regressed / improved / appeared / disappeared. |
-| `--fail-on-regression` | With `--baseline`: exit `6` if a metric's aggregate or any row's score dropped by more than the tolerance. |
-| `--regression-tolerance DELTA` | Drop tolerated before `--fail-on-regression` fires (default `0`, right for deterministic metrics). An LLM-judged metric moves between identical runs: give it the spread you measured (`0.02`–`0.05` is typical). |
-| `--row-regression-tolerance DELTA` | The same for a single row's score (default: `--regression-tolerance`). One judged row is noisier than the mean, so this is usually higher. |
+| `--fail-on-regression` | With `--baseline`: exit `6` if a metric's aggregate or any row's score dropped by more than the tolerance. For an agent whose answers vary, add `--regression-alpha`. |
+| `--regression-alpha ALPHA` | For an agent or a judge whose answers vary from run to run: fail only if a metric dropped by more than chance explains, by a paired test over the rows. At most this share of unchanged runs fail; `0.05` is usual. Single rows are listed, not judged. See [how many rows it needs](evals.md#when-the-answers-vary). |
+| `--regression-tolerance DELTA` | Drop tolerated before `--fail-on-regression` fires (default `0`). It holds for each row as well, and a pass/fail row that flips drops by `1`. |
+| `--row-regression-tolerance DELTA` | The same for a single row's score (default: `--regression-tolerance`). |
 | `--fail-on-missing` | With `--baseline`: exit `6` if rows in the baseline are absent from this run, or if a metric the baseline scored is no longer scored. Removing the rows (or the metric) an agent fails raises its score; this catches it. Missing rows and metrics are always reported, with or without the flag. |
 | `--output PATH` | Write full per-row results as JSON (the `--baseline` input). |
 | `--junit PATH` | Write JUnit XML: one testcase per row × metric; failures carry expected / actual / input (truncated; the document is size-capped). |
@@ -247,7 +248,7 @@ Exit codes:
 | `3` | `--fail-under` missed. |
 | `4` | Rows errored with `--fail-on-error` -- **always** when every row errored, or when a metric failed on every row (its `0.0` is then an error default, not a score: typically a check the rows do not declare data for, or a tool-call check on an agent whose result does not say which tools it called). |
 | `5` | Rows dropped as transient with `--fail-on-incomplete` -- **always** when every row was. |
-| `6` | Regressed against `--baseline` with `--fail-on-regression`, or baseline rows or metrics are missing with `--fail-on-missing`. |
+| `6` | Regressed against `--baseline` with `--fail-on-regression` (or too few rows for `--regression-alpha` to tell), or baseline rows or metrics are missing with `--fail-on-missing`. |
 
 When several gates fail, the most severe code wins (`4`, `5`, `3`, `6`) and each
 failure is printed. With `--json`, stdout carries the summary, `completeness`,
@@ -262,12 +263,13 @@ Copy-paste CI step:
     adapt evaluate "myapp.agents:build()" --data evals/golden.jsonl \
       --metric checks --extract-output --concurrency 8 \
       --fail-under 0.9 --fail-on-error --fail-on-incomplete \
-      --baseline evals/baseline.json --fail-on-regression \
+      --baseline evals/baseline.json --fail-on-regression --regression-alpha 0.05 \
       --output eval-results.json --junit eval-junit.xml
 ```
 
-Refresh the baseline by committing a new `--output` file from a run you accept.
-Give dataset rows an `id` so rows are matched by identity, not position.
+When you accept a change, refresh the baseline by committing the `--output` file of
+one ordinary run. Give dataset rows an `id` so rows are matched by identity, not
+position.
 
 ---
 

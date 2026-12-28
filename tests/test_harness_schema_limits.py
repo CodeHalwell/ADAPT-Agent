@@ -95,10 +95,10 @@ def test_a_check_may_take_a_second_and_leaves_no_limit_behind(
 
 
 def test_a_long_list_of_distinct_ids_is_an_ordinary_call() -> None:
-    """Compared two by two, five thousand would use up the second."""
+    """Compared two by two, twenty thousand would take many times the second there is."""
     unique = {"properties": {"ids": {"uniqueItems": True}}}
-    assert validate(unique, {"ids": list(range(5_000))}) == []
-    assert validate(unique, {"ids": [f"order-{i}" for i in range(5_000)]}) == []
+    assert validate(unique, {"ids": list(range(20_000))}) == []
+    assert validate(unique, {"ids": [f"order-{i}" for i in range(20_000)]}) == []
 
 
 @pytest.mark.parametrize(
@@ -116,6 +116,9 @@ def test_a_long_list_of_distinct_ids_is_an_ordinary_call() -> None:
         ([None, None], False),
         ([{"a": 1}, {"a": 2}], True),
         ([{"a": 1}, {"a": 1}], False),
+        ([[True], [1]], True),
+        ([{"a": [0]}, {"a": [False]}], True),
+        ([{"a": [0]}, {"a": [0.0]}], False),
     ],
 )
 def test_items_are_unique_as_json_has_it(items: list[Any], unique: bool) -> None:

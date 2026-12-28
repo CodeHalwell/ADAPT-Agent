@@ -466,8 +466,10 @@ order, with their arguments. See [Running Evals](evals.md#trajectory-tool-call-e
 - `to_junit(report, path=None, *, thresholds=None, ...) -> str` — JUnit XML, one
   test case per row × metric.
 - `load_results(path) -> dict`;
-  `compare_runs(current, baseline, *, tolerance=0.0, row_tolerance=None, fail_on_missing=False) -> RunComparison`
-  — per-metric deltas and the rows that regressed or improved.
+  `compare_runs(current, baseline, *, tolerance=0.0, row_tolerance=None, fail_on_missing=False, alpha=None) -> RunComparison`
+  — per-metric deltas and the rows that regressed or improved. With `alpha=0.05`
+  only a drop that chance does not explain is a regression, and `p_values` has the
+  paired test's result for each metric.
   `RunComparison.missing_rows` and `missing_metrics` list what the baseline
   scored and the current run did not; with `fail_on_missing=True` either makes
   `has_regression` true.

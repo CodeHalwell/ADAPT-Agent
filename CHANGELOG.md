@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A regression gate for agents whose answers vary.** `adapt evaluate
+  --fail-on-regression` fails if any row dropped, and an agent that calls a model drops
+  a row or two in nearly every run, changed or not. With `--regression-alpha 0.05` it
+  fails only if a metric dropped by more than chance explains, by a paired test over the
+  rows: at most 5% of unchanged runs. In Python this is `compare_runs(..., alpha=0.05)`.
+  What the gate does without the option has not changed, but its message now says when
+  chance could explain the failure. The guide shows how many rows it takes to catch a
+  drop, and the examples of a CI gate now use the option.
+
+### Fixed
+
+- A tolerance below 0 is refused before `adapt evaluate` runs the agent, not after.
+- In a tool's schema, `enum`, `const` and `uniqueItems` told `true` from `1`, but not
+  `[true]` from `[1]`, nor `{"a": false}` from `{"a": 0}`. They do now.
+- **A payment could be made twice.** If `max_seconds` ran out while a harness agent's tool
+  was at work, the model was told that the call "was not run", and the next turn of a
+  session could make it again. The model is now told that the call did not finish and may
+  have taken effect, so it can check first. The trajectory, a stream and a log show the
+  call with its arguments, as they do any other that ran. The same holds for a call made by
+  an interpreter's code, by a sub-agent or on resume, and for a deferred call whose answer
+  came too late to be read. A call whose tool had not started is still "not run".
+
+### Security
+
+- **An approver was not shown a tool's default arguments.** If the model left `amount`
+  out, the approver of a harness agent saw an order number, and the tool paid its default
+  of 100. Nor did a rule such as `tool['arguments']['env'] == 'production'` fire on a tool
+  whose default is production. The gate, an approver, an `ask` question, a paused call, a
+  dry run and a rule about earlier calls now see the values the tool will use, those in a
+  dataclass or a Pydantic model included. A model's own serialisers do not run for this,
+  so a value they would mask is shown. A call approved on resume runs with the values
+  the person saw, or not at all. The history, the trajectory and the logs keep the call as
+  the model made it. Check two kinds of rule: `amount > 500` no longer refuses a call only
+  because the amount was left out, and `'amount' not in tool['arguments']` is no longer
+  true of an argument with a default. A detector reads the defaults too.
+- A default that looks like a secret, by its name (`api_key`, `token`) or its form, is not
+  shown to any of them. Nor is a field declared with `repr=False`, or in Pydantic with
+  `exclude=True`, an object with no text of its own, such as a client, or a default of more
+  than about 10,000 characters. The description of a `CodeInterpreter` printed a default
+  that looks like a secret for the model to read; it now shows `...` instead. Pass a key in
+  `deps=`, not in a default.
+
 ## [0.13.1] - 2026-12-27
 
 **Upgrading from 0.13.0:** there is nothing to change in your code. If you read an API

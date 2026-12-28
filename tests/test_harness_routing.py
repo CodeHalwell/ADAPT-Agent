@@ -761,6 +761,19 @@ def test_an_ask_is_sent_the_call_and_nothing_else() -> None:
     ]
 
 
+def test_an_ask_is_sent_the_defaults_a_call_leaves_out() -> None:
+    @tool(name="refund")
+    def pay_back(order_id: str, amount: float = 100.0, api_key: str = "0123456789") -> str:
+        """Refund an order."""
+        return "refunded"
+
+    decider = ScriptedDecisions([0.1])
+    model = ScriptedProvider([tool_calls(("refund", {"order_id": "7"})), reply("done")])
+    Agent(model=model, tools=[pay_back], ask=Ask(decider, "Is it risky?")).run("refund order 7")
+    (sent,) = decider.requests
+    assert sent.state == {"tool": "refund", "arguments": {"order_id": "7", "amount": 100.0}}
+
+
 def test_an_ask_never_loosens_and_is_not_put_about_a_refused_call() -> None:
     policies = [
         ToolPolicy(deny=["refund"]),

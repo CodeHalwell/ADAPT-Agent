@@ -93,6 +93,7 @@ Configuration file schema (JSON)
 """
 
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -127,6 +128,9 @@ EXIT_INCOMPLETE = 5
 EXIT_REGRESSION = 6
 #: ``optimize`` / ``train`` found no confirmed improvement (``--fail-if-not-improved``).
 EXIT_NOT_IMPROVED = 7
+
+#: The level a failed regression gate suggests for an agent whose answers vary.
+_USUAL_ALPHA = 0.05
 
 #: One line under the name in ``--help`` and ``info``.
 _TAGLINE = "evaluate and optimise LLM agents against golden datasets, with built-in guardrails"
@@ -207,23 +211,32 @@ def add_gating_arguments(sub: Any) -> None:
         "--fail-on-regression",
         action="store_true",
         help="With --baseline: exit 6 if any metric's aggregate or any row's score dropped "
-        "by more than --regression-tolerance.",
+        "by more than --regression-tolerance. For an agent whose answers vary, add "
+        "--regression-alpha.",
+    )
+    gate.add_argument(
+        "--regression-alpha",
+        type=float,
+        default=None,
+        metavar="ALPHA",
+        help="For an agent or a judge whose answers vary from run to run: exit 6 only if a "
+        "metric dropped by more than chance explains, by a paired test over the rows. At "
+        "most this share of unchanged runs fail; 0.05 is usual.",
     )
     gate.add_argument(
         "--regression-tolerance",
         type=float,
         default=0.0,
         metavar="DELTA",
-        help="Score drop tolerated before --fail-on-regression fires (default 0). For an "
-        "LLM-judged metric give the run-to-run spread you measured, or every run regresses.",
+        help="Score drop tolerated before --fail-on-regression fires (default 0). It holds "
+        "for each row as well, unless --row-regression-tolerance is given.",
     )
     gate.add_argument(
         "--row-regression-tolerance",
         type=float,
         default=None,
         metavar="DELTA",
-        help="The same for a single row's score (default: --regression-tolerance). One "
-        "judged row is noisier than the mean, so this is usually set higher.",
+        help="The same for a single row's score (default: --regression-tolerance).",
     )
     gate.add_argument(
         "--fail-on-missing",
@@ -1923,12 +1936,14 @@ def comparison_gates(args: Any, comparison: Any) -> list[tuple[int, str]]:
         runs = " and ".join(comparison.truncated_runs)
         return [(EXIT_REGRESSION, f"Cannot compare all rows with truncated {runs} results")]
     failed = []
-    if args.fail_on_regression and (comparison.regressed_metrics or comparison.regressed_rows):
+    if args.fail_on_regression and comparison.is_worse:
+        failed.append((EXIT_REGRESSION, regression_message(comparison)))
+    elif args.fail_on_regression and comparison.cannot_fail:
         failed.append(
             (
                 EXIT_REGRESSION,
-                f"regressed against baseline: metrics {comparison.regressed_metrics}, "
-                f"{len(comparison.regressed_rows)} row score(s) dropped (--fail-on-regression)",
+                "there are too few rows to tell a regression from chance: add some, or gate "
+                "without --regression-alpha (--fail-on-regression)",
             )
         )
     absent = missing_from_run(comparison) if fail_missing else []
@@ -1940,6 +1955,32 @@ def comparison_gates(args: Any, comparison: Any) -> list[tuple[int, str]]:
             )
         )
     return failed
+
+
+def regression_message(comparison: Any) -> str:
+    """What got worse, and whether an agent whose answers vary would do so by chance."""
+    if comparison.alpha is not None:
+        found = ", ".join(
+            f"{metric} ({p_text(comparison.p_values[metric])})"
+            for metric in comparison.regressed_metrics
+        )
+        return f"regressed against baseline by more than chance: {found} (--fail-on-regression)"
+    message = (
+        f"regressed against baseline: metrics {comparison.regressed_metrics}, "
+        f"{len(comparison.regressed_rows)} row score(s) dropped (--fail-on-regression)"
+    )
+    tested = dataclasses.replace(comparison, alpha=_USUAL_ALPHA)
+    if not (tested.is_worse or tested.cannot_fail):
+        message += (
+            ". If the agent's answers vary from run to run, chance alone can explain this: "
+            f"gate with --regression-alpha {_USUAL_ALPHA:g}"
+        )
+    return message
+
+
+def p_text(p_value: float) -> str:
+    """A p-value to four places; one that would round to nothing is below 0.0001."""
+    return f"p={p_value:.4f}" if p_value >= 0.0001 else "p<0.0001"
 
 
 def missing_from_run(comparison: Any) -> list[str]:
@@ -2014,9 +2055,13 @@ def run_evaluation(args: Any) -> tuple[Any, dict[str, float], Any]:
         ("--fail-on-regression", args.fail_on_regression),
         ("--fail-on-missing", args.fail_on_missing),
         ("--row-regression-tolerance", args.row_regression_tolerance is not None),
+        ("--regression-alpha", args.regression_alpha is not None),
     ):
         if given and not args.baseline:
             raise ValueError(f"{flag} needs --baseline RESULTS.json")
+    reporting.check_gate(
+        args.regression_tolerance, args.row_regression_tolerance, args.regression_alpha
+    )
     if args.concurrency < 1:
         raise ValueError("--concurrency must be at least 1")
     target = build_target(args)
@@ -2041,6 +2086,7 @@ def run_evaluation(args: Any) -> tuple[Any, dict[str, float], Any]:
             tolerance=args.regression_tolerance,
             row_tolerance=args.row_regression_tolerance,
             fail_on_missing=args.fail_on_missing,
+            alpha=args.regression_alpha,
         )
     if args.output:
         reporting.to_json(report, args.output, metadata={"target": args.target, "data": args.data})
@@ -2094,10 +2140,12 @@ def print_row_errors(report: Any) -> None:
 def print_comparison(baseline_path: str, comparison: Any) -> None:
     """How this run moved against the ``--baseline`` one, metric by metric and row by row."""
     print(f"  vs baseline {baseline_path}:")
+    p_values = comparison.p_values if comparison.alpha is not None else {}
     for metric_name, delta in sorted(comparison.metrics.items()):
+        chance = f", {p_text(p_values[metric_name])}" if metric_name in p_values else ""
         print(
             f"    - {metric_name}: {delta['baseline']:.4f} -> {delta['current']:.4f} "
-            f"({delta['delta']:+.4f})"
+            f"({delta['delta']:+.4f}{chance})"
         )
     print(
         f"    rows regressed: {len(comparison.regressed_rows)}, improved: "

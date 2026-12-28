@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import xml.etree.ElementTree as ET
+from typing import Any
 
 import pytest
 
@@ -320,6 +321,109 @@ def test_compare_runs_tolerance_and_position_matching_warning() -> None:
     b = harness.evaluate(lambda x: "b", rows)
     assert not reporting.compare_runs(b, a, tolerance=1.0).has_regression
     assert any("position" in w for w in reporting.compare_runs(b, a).warnings)
+
+
+def scored(**metrics: list[float]) -> dict[str, Any]:
+    """A results document whose row ``k`` has the ``k``-th score of each metric."""
+    rows = [
+        {"index": k, "id": f"r{k}", "scores": dict(zip(metrics, row, strict=True))}
+        for k, row in enumerate(zip(*metrics.values(), strict=True))
+    ]
+    aggregate = {name: sum(scores) / len(scores) for name, scores in metrics.items()}
+    return {"summary": {"aggregate": aggregate, "primary_metric": "m"}, "rows": rows}
+
+
+def flips(worse: int, better: int, rows: int = 40) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Two runs on ``rows`` rows, where so many went from right to wrong and back."""
+    before = [1.0] * worse + [0.0] * better + [1.0] * (rows - worse - better)
+    after = [0.0] * worse + [1.0] * better + [1.0] * (rows - worse - better)
+    return scored(m=after), scored(m=before)
+
+
+@pytest.mark.parametrize(
+    ("worse", "better", "p_value", "regressed"),
+    [
+        (5, 5, 0.6230, False),
+        (6, 1, 0.0625, False),
+        (5, 0, 0.0312, True),
+        (4, 0, 0.0625, False),
+        (12, 3, 0.0176, True),
+        (3, 12, 0.9963, False),
+        (0, 0, 1.0, False),
+    ],
+)
+def test_alpha_asks_whether_the_drops_outweigh_the_gains(
+    worse: int, better: int, p_value: float, regressed: bool
+) -> None:
+    comparison = reporting.compare_runs(*flips(worse, better), alpha=0.05)
+    assert comparison.p_values["m"] == pytest.approx(p_value, abs=1e-4)
+    assert comparison.has_regression is regressed is comparison.is_worse
+    assert comparison.regressed_metrics == (["m"] if regressed else [])
+    assert len(comparison.regressed_rows) == worse  # listed all the same
+    strict = reporting.compare_runs(*flips(worse, better))
+    assert strict.has_regression is bool(worse)
+
+
+def test_alpha_holds_for_all_the_metrics_together() -> None:
+    """Five drops and no gain is p = 0.03: enough by itself, not as one of three."""
+    one, base = flips(5, 0)
+    after, before = ([row["scores"]["m"] for row in doc["rows"]] for doc in (one, base))
+    current = scored(a=after, b=before, c=before)
+    comparison = reporting.compare_runs(current, scored(a=before, b=before, c=before), alpha=0.05)
+    assert comparison.p_values == {"a": 1 / 32, "b": 1.0, "c": 1.0}
+    assert not comparison.has_regression
+    # Seven drops pass the strictest level, and then five are held to the next.
+    seven = scored(a=after, b=[0.0] * 7 + [1.0] * 33)
+    assert reporting.compare_runs(
+        seven, scored(a=before, b=before), alpha=0.05
+    ).regressed_metrics == ["a", "b"]
+
+
+def test_alpha_works_on_the_rows_both_runs_scored() -> None:
+    """Ten rows that dropped are not made up for by a hundred easy ones added since."""
+    current = scored(m=[0.0] * 20 + [1.0] * 100)
+    baseline = scored(m=[1.0] * 10 + [0.0] * 10)
+    current["rows"][0]["transient_metrics"] = baseline["rows"][1]["transient_metrics"] = ["m"]
+    comparison = reporting.compare_runs(current, baseline, alpha=0.05)
+    assert comparison.metrics["m"]["delta"] > 0.3
+    assert sorted(comparison.deltas["m"]) == [-1.0] * 8 + [0.0] * 10
+    assert comparison.p_values["m"] == 1 / 256 and comparison.regressed_metrics == ["m"]
+    assert reporting.compare_runs(current, baseline, tolerance=0.45).regressed_metrics == []
+
+
+def test_a_tolerance_still_applies_with_alpha() -> None:
+    runs = flips(6, 0)  # the mean drops by 0.15, p = 0.02
+    assert reporting.compare_runs(*runs, tolerance=0.14, alpha=0.05).has_regression
+    assert not reporting.compare_runs(*runs, tolerance=0.16, alpha=0.05).has_regression
+
+
+def test_alpha_says_when_there_are_too_few_rows_to_tell() -> None:
+    comparison = reporting.compare_runs(*flips(4, 0, rows=4), alpha=0.05)
+    assert comparison.undecided == ["m"] and comparison.cannot_fail
+    assert not comparison.has_regression
+    assert any("too few rows to tell a drop in ['m']" in each for each in comparison.warnings)
+    enough = reporting.compare_runs(*flips(5, 0, rows=5), alpha=0.05)
+    assert enough.undecided == [] and enough.has_regression and not enough.warnings
+    strict = reporting.compare_runs(*flips(4, 0, rows=4))
+    assert strict.undecided == [] and not strict.cannot_fail and strict.has_regression
+    current, baseline = flips(9, 0)
+    for row in current["rows"]:
+        row["id"] += " of another set"
+    assert reporting.compare_runs(current, baseline, alpha=0.05).cannot_fail  # no row in common
+
+
+def test_missing_rows_still_fail_a_gate_with_alpha() -> None:
+    current, baseline = flips(1, 0)
+    del current["rows"][5]
+    options: dict[str, Any] = {"alpha": 0.05, "fail_on_missing": True}
+    comparison = reporting.compare_runs(current, baseline, **options)
+    assert comparison.has_regression and not comparison.is_worse
+
+
+@pytest.mark.parametrize("alpha", [0, 1, -0.1, 5, float("nan"), True, "0.05"])
+def test_alpha_is_a_share(alpha: Any) -> None:
+    with pytest.raises(ValueError, match="alpha must be"):
+        reporting.compare_runs(*flips(1, 0), alpha=alpha)
 
 
 def test_a_metric_that_raises_is_counted_as_a_row_error() -> None:

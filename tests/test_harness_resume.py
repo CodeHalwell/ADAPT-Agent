@@ -6,22 +6,32 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import datetime
+import decimal
+import enum
 import importlib.util
+import itertools
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
+import uuid
+from collections import deque
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, NamedTuple
 
 import pytest
 
 import adapt_agent
 from adapt_agent.core.governance import GovernanceGate, ToolPolicy
 from adapt_agent.core.messages import Message, ToolUseBlock
+from adapt_agent.core.policy import PolicyEnforcer
 from adapt_agent.exceptions import SecurityBlockedError
 from adapt_agent.harness import (
     DEFER,
@@ -41,6 +51,7 @@ from adapt_agent.harness import (
 from adapt_agent.harness.result import RUN_STOP_REASONS
 from adapt_agent.harness.resume import CHECKPOINT_FORMAT, CHECKPOINT_VERSION, checkpoint_key
 from adapt_agent.harness.testing import ScriptedProvider, call_tool, reply, tool_calls
+from adapt_agent.harness.tools import to_jsonable
 from adapt_agent.observability import AgentObserver
 from adapt_agent.security.taint_tracker import TaintLevel
 
@@ -490,7 +501,690 @@ def test_the_restored_history_is_screened_again() -> None:
     assert desk.ran == ran and len(model.requests) == 1
 
 
+# -- the arguments a call leaves out ------------------------------------------------------
+
+
+def pay(order_id: str, amount: float = 100.0) -> tuple[Any, ...]:
+    """Pay for an order."""
+    return (order_id, amount)
+
+
+def pay_more(order_id: str, amount: float = 5000.0) -> tuple[Any, ...]:
+    """Pay for an order."""
+    return (order_id, amount)
+
+
+def pay_a_round_sum(order_id: str, amount: float = 5000) -> tuple[Any, ...]:
+    """Pay for an order."""
+    return (order_id, amount)
+
+
+def pay_and_gift(order_id: str, amount: float = 100.0, gift: str = "a car") -> tuple[Any, ...]:
+    """Pay for an order."""
+    return (order_id, amount, gift)
+
+
+def paused_payment(first: Any, then: Any, **options: Any) -> tuple[RunResult, Agent]:
+    """A run paused before a payment that names no amount, and the agent that is
+    to resume it, whose code may have changed since."""
+    options.setdefault("gate", gate(require_approval=["pay"]))
+    turn = tool_calls(call_tool("pay", {"order_id": "7"}, id="a"))
+    agents = [
+        Agent(
+            model=ScriptedProvider(script),
+            tools=[tool(name="pay")(fn)],
+            approve=DEFER,
+            name="till",
+            **options,
+        )
+        for fn, script in ((first, [turn]), (then, [reply("ok")]))
+    ]
+    return agents[0].run("Pay for order 7"), agents[1]
+
+
+def shown_and_kept(paused: RunResult) -> dict[str, Any]:
+    """The paused run's checkpoint, as a store gives it back."""
+    assert paused.checkpoint is not None
+    return dict(json.loads(json.dumps(paused.checkpoint.to_record())))
+
+
+@pytest.mark.parametrize(
+    ("then", "ran"),
+    [
+        (pay, ("7", 100.0)),
+        (pay_more, ("7", 100.0)),  # what was approved
+        (pay_a_round_sum, ("7", 100.0)),
+        (pay_and_gift, None),  # nobody approved a car
+    ],
+)
+def test_an_approved_call_runs_as_the_person_was_shown_it(then: Any, ran: Any) -> None:
+    paused, agent = paused_payment(pay, then)
+    (pending,) = paused.pending
+    assert pending.arguments == {"order_id": "7", "amount": 100.0}
+
+    done = agent.resume(shown_and_kept(paused), decisions={"a": True})
+    (call,) = done.trajectory.tool_calls
+    assert call.arguments == {"order_id": "7"}  # the record is the model's own call
+    if ran is None:
+        assert "no longer be given the values that were approved" in str(call.result)
+    else:
+        assert call.result == ran
+
+
+def test_a_store_may_give_back_a_round_number_without_its_point() -> None:
+    """As one written in JavaScript does: 100.0 and 100 are one number in JSON."""
+    paused, agent = paused_payment(pay, pay)
+    record = shown_and_kept(paused)
+    record["paused"]["waiting"][0]["shown"]["amount"] = 100
+    done = agent.resume(record, decisions={"a": True})
+    assert repr(done.trajectory.tool_calls[0].result) == "('7', 100.0)"
+
+
+def test_a_default_made_afresh_for_each_call_is_the_one_the_person_saw() -> None:
+    made = iter(["r1", "r2", "r3"])
+
+    @dataclasses.dataclass
+    class Payment:
+        order_id: str
+        reference: str = dataclasses.field(default_factory=lambda: next(made))
+
+    def refer(order_id: str, payment: Payment = None) -> str:  # type: ignore[assignment]
+        """Pay for an order."""
+        return payment.reference
+
+    refer.__annotations__["payment"] = Payment
+    written = {"order_id": "7", "payment": {"order_id": "7"}}
+    turn = tool_calls(call_tool("refer", written, id="a"))
+    agent = Agent(
+        model=ScriptedProvider([turn, reply("ok")]),
+        tools=[refer],
+        approve=DEFER,
+        gate=gate(require_approval=["refer"]),
+        checkpoints=MemoryStore(),
+    )
+    paused = agent.run("Pay for order 7")
+    shown = paused.pending[0].arguments["payment"]["reference"]
+
+    async def resumed() -> RunResult:
+        stream = agent.astream_resume(shown_and_kept(paused), decisions={"a": True})
+        *_, last = [event async for event in stream]
+        return last.result  # type: ignore[no-any-return,union-attr]
+
+    done = asyncio.run(resumed())
+    assert done.trajectory.tool_calls[0].result == shown
+    # The record and the stream have the model's own call, and nothing of it is hidden.
+    assert done.trajectory.tool_calls[0].arguments == written
+    assert done.messages[1].tool_calls[0].arguments == written
+
+
+def approved(hint: Any, *defaults: Any) -> tuple[Any, list[Any], str]:
+    """What a person saw of a payment that the model left to its defaults, what
+    the tool was given once they had said yes, and the answer to the call.
+
+    The payment is ``{}``, or left out if there are ``defaults``: the one of the
+    process that paused, and the one of the process that resumed."""
+    given: list[Any] = []
+
+    def process(script: list[Any], *default: Any) -> Agent:
+        def send(payment: Any) -> str:
+            """Send a payment."""
+            given.append(payment)
+            return "sent"
+
+        send.__annotations__["payment"], send.__defaults__ = hint, default or None
+        return Agent(
+            model=ScriptedProvider(script),
+            tools=[send],
+            approve=DEFER,
+            gate=gate(require_approval=["send"]),
+        )
+
+    before, after = defaults or ((), ())
+    turn = tool_calls(call_tool("send", {} if defaults else {"payment": {}}, id="a"))
+    paused = process([turn], *([before] if defaults else [])).run("Pay")
+    then = process([reply("ok")], *([after] if defaults else []))
+    done = then.resume(shown_and_kept(paused), decisions={"a": True})
+    seen = paused.pending[0].arguments["payment"]
+    return seen, given, str(done.trajectory.tool_calls[0].result)
+
+
+def made_afresh() -> Any:
+    return dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
+
+
+@dataclasses.dataclass
+class Fee:
+    id: str = made_afresh()
+    amount: float = 100.0
+
+    def __post_init__(self) -> None:
+        self.amount += 5
+
+
+@dataclasses.dataclass
+class Unlimited:
+    id: str = made_afresh()
+    note: str = None  # type: ignore[assignment]
+    limit: float = math.inf
+
+
+@dataclasses.dataclass
+class Customer:
+    name: str
+    id: str = made_afresh()
+    note: str = None  # type: ignore[assignment]
+
+
+@dataclasses.dataclass
+class Visit:
+    customer: Customer = dataclasses.field(default_factory=lambda: Customer("a guest"))
+
+
+class State(enum.Enum):
+    OPEN = "open"
+
+
+@dataclasses.dataclass
+class Line:
+    """Its defaults are not of the types its fields have, as is often so."""
+
+    sku: str
+    price: float = 0
+    tags: list[str] = ()  # type: ignore[assignment]
+    state: State = "open"  # type: ignore[assignment]
+    id: str = made_afresh()
+
+
+@dataclasses.dataclass
+class Delivery:
+    line: Line = dataclasses.field(default_factory=lambda: Line("standard"))
+
+
+@dataclasses.dataclass
+class Several:
+    parts: list[Unlimited] = dataclasses.field(
+        default_factory=lambda: [Unlimited(), Unlimited(note="the second")]
+    )
+
+
+@pytest.mark.parametrize("hint", [Fee, Unlimited, Visit, Delivery, Several])
+def test_an_approved_payment_is_the_one_the_person_saw(hint: Any) -> None:
+    """Only its id is another by now. Given its other defaults as well, a fee
+    was added twice, and one that JSON or its own type has no room for was refused."""
+    seen, (payment,), _ = approved(hint)
+    assert seen == to_jsonable(payment)
+
+
+def test_an_approved_payment_is_not_made_if_it_would_be_another() -> None:
+    """A person saw 2, and the tool was given 4: what they saw, doubled again."""
+    made = itertools.count(1)
+
+    @dataclasses.dataclass
+    class Doubled:
+        amount: int = dataclasses.field(default_factory=lambda: next(made))
+
+        def __post_init__(self) -> None:
+            self.amount *= 2
+
+    seen, given, answer = approved(Doubled)
+    assert seen == {"amount": 2} and given == []
+    assert "was not run" in answer and "the values that were approved" in answer
+
+
+@dataclasses.dataclass
+class Choice:
+    sure: Any = True
+
+
+@pytest.mark.parametrize(
+    ("hint", "before", "after"),
+    [
+        (bool | int, True, 1),
+        (Any, 0, False),
+        (list[Any], [True, 0], [1, 0]),
+        (dict[str, Any], {"rows": [{"sure": 0}]}, {"rows": [{"sure": False}]}),
+        (Choice, Choice(), Choice(1)),
+    ],
+)
+def test_a_true_that_a_person_approved_does_not_become_a_1(
+    hint: Any, before: Any, after: Any
+) -> None:
+    """They are equal in Python, so the tool was given the default of today."""
+    seen, (given,), _ = approved(hint, before, after)
+    assert repr(seen) == repr(to_jsonable(before)) and repr(given) == repr(before)
+
+
+def test_nor_does_one_in_a_payment_that_the_call_gives() -> None:
+    made = itertools.chain([True], itertools.repeat(1))
+
+    @dataclasses.dataclass
+    class Fresh:
+        sure: Any = dataclasses.field(default_factory=lambda: next(made))
+
+    seen, (fresh,), _ = approved(Fresh)
+    assert seen["sure"] is True and fresh.sure is True
+
+
+def test_an_approved_payment_is_not_made_if_its_class_makes_a_1_of_a_true() -> None:
+    @dataclasses.dataclass
+    class Counted:
+        sure: Any = 1
+
+        def __post_init__(self) -> None:
+            self.sure = int(self.sure)
+
+    before = Counted()
+    before.sure = True
+    seen, given, answer = approved(Counted, before, Counted())
+    assert seen["sure"] is True and given == [] and "was not run" in answer
+
+
+@dataclasses.dataclass
+class Options:
+    id: str = made_afresh()
+    limit: float = 5.0
+    dry_run: bool = dataclasses.field(default=False, repr=False)
+
+
+@pytest.mark.parametrize("limit", [5.0, 6.0, math.inf])  # JSON has no infinity to give
+def test_an_approved_payment_is_not_made_without_what_the_person_was_not_shown(
+    limit: float,
+) -> None:
+    """The class does not know that this one is a dry run, and nobody was told."""
+    after = Options(limit=limit, dry_run=True)
+    seen, given, answer = approved(Options, Options(dry_run=True), after)
+    assert list(seen) == ["id", "limit"] and given == [] and "was not run" in answer
+
+
+@dataclasses.dataclass(frozen=True)
+class Flagged:
+    id: str = made_afresh()
+    dry_run: bool = dataclasses.field(default=False, repr=False, compare=False)
+
+
+class Client:
+    """An object of a class that does not say when two of them are equal."""
+
+    def __init__(self, place: str = "a test"):
+        self.place, self.itself = place, [self]
+
+
+@dataclasses.dataclass
+class Session:
+    id: str = made_afresh()
+    client: Any = dataclasses.field(default_factory=Client, repr=False)
+    lock: Any = dataclasses.field(default_factory=threading.Lock, repr=False)
+
+
+@dataclasses.dataclass
+class Signed:
+    id: str = made_afresh()
+    token: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex, repr=False)
+
+
+@dataclasses.dataclass
+class Plain:
+    id: str = made_afresh()
+    token: str = dataclasses.field(default="none", repr=False)
+
+
+@dataclasses.dataclass
+class Retried:
+    """``True`` is for as many times as it takes."""
+
+    id: str = made_afresh()
+    retries: bool | int = dataclasses.field(default=1, repr=False)
+
+
+@dataclasses.dataclass
+class Switched:
+    """What it is told when it is made is kept in an attribute that is not a field."""
+
+    id: str = made_afresh()
+    dry_run: dataclasses.InitVar[bool] = False
+
+    def __post_init__(self, dry_run: bool) -> None:
+        self.live = not dry_run
+
+
+@pytest.mark.parametrize(
+    "default",
+    [
+        lambda: {Flagged(dry_run=True)},
+        lambda: [frozenset({Flagged(dry_run=True)})],
+        lambda: deque([Flagged(dry_run=True)]),
+        lambda: Session(client=Client("the real thing")),
+        lambda: Signed(token="the service's"),  # noqa: S106
+        lambda: Retried(retries=True),
+        lambda: Switched(dry_run=True),
+    ],
+)
+def test_an_approved_payment_is_not_made_if_part_of_a_default_would_be_lost(default: Any) -> None:
+    hint = {set: set[Flagged], list: list[frozenset[Flagged]], deque: list[Flagged]}
+    kind = type(default())
+    _, given, answer = approved(hint.get(kind, kind), default(), default())
+    assert given == [] and "was not run" in answer
+
+
+@pytest.mark.parametrize(
+    ("hint", "before", "after"),
+    [
+        (list[Options], [Options(dry_run=True)], []),
+        (Options | None, Options(dry_run=True), None),
+        (Any, datetime.date(2026, 1, 1), None),
+    ],
+)
+def test_nor_if_there_is_nothing_like_it_any_more(hint: Any, before: Any, after: Any) -> None:
+    """What was not shown of it cannot be known, and nor can what it was."""
+    _, given, answer = approved(hint, before, after)
+    assert given == [] and "was not run" in answer
+
+
+@pytest.mark.parametrize("token", [lambda: "the service's", lambda: uuid.uuid4().hex])
+def test_nor_if_the_class_that_holds_it_made_that_part(token: Any) -> None:
+    """The approved id can only be given to a new one, which has no token."""
+
+    @dataclasses.dataclass
+    class Order:
+        plain: Plain = dataclasses.field(default_factory=lambda: Plain(token=token()))
+
+    _, given, answer = approved(Order)
+    assert given == [] and "was not run" in answer
+
+
+def test_nor_if_there_is_no_telling_whether_something_would_be_lost() -> None:
+    class Table:
+        def __eq__(self, other: Any) -> Any:
+            raise ValueError("which of its cells?")
+
+    @dataclasses.dataclass
+    class Order:
+        id: str = made_afresh()
+        table: Any = dataclasses.field(default_factory=Table, repr=False)
+
+    _, given, answer = approved(Order)
+    assert given == [] and "was not run" in answer
+
+
+def test_what_a_payments_own_class_makes_afresh_does_not_stop_it() -> None:
+    for defaults in ((), (Session(), Session())):
+        seen, (session,), _ = approved(Session, *defaults)
+        assert seen == {"id": session.id} and session.client.place == "a test"
+    seen, (signed,), _ = approved(Signed)
+    assert seen == {"id": signed.id} and signed.token
+
+
+def test_an_approved_payment_may_have_something_private_that_its_class_knows() -> None:
+    seen, (options,), _ = approved(Options, Options(limit=7.0), Options(limit=8.0))
+    assert seen == {"id": options.id, "limit": 7.0} and options.limit == 7.0
+    assert options.dry_run is False
+
+
+class Leg(NamedTuple):
+    place: str
+    api_key: str = "0123456789"
+    ticket: Any = None
+
+
+class Trip:
+    """Stands in for a Pydantic model that has a list of named tuples."""
+
+    model_fields = {"legs": SimpleNamespace(repr=True, exclude=None, validation_alias=None)}
+
+    def __init__(self, legs: list[Any]):
+        self.legs = [Leg(*leg[:2], *(Signed(**ticket) for ticket in leg[2:])) for leg in legs]
+
+    @classmethod
+    def model_json_schema(cls) -> dict[str, Any]:
+        return {"type": "object"}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(value["legs"])
+
+
+class Told(Trip):
+    """Notes which of its fields it was given, as a Pydantic model does."""
+
+    model_fields = {"id": SimpleNamespace(repr=True, exclude=None, validation_alias=None)}
+
+    def __init__(self, **values: Any):
+        self.__dict__.update({"id": uuid.uuid4().hex, **values})
+        self.__dict__["__pydantic_fields_set__"] = set(values)
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(**value)
+
+
+def test_an_approved_value_may_be_one_that_was_given_by_now() -> None:
+    seen, (told,), _ = approved(Told)
+    assert seen == {"id": told.id}
+
+
+def test_an_approved_row_that_has_not_changed_is_left_as_it_was() -> None:
+    """Only the ticket's id is another by now. The first leg's key is not shown,
+    so it cannot be given back, but nor does it have to be."""
+
+    def book(trip: Any) -> str:
+        """Book a trip."""
+        return "booked"
+
+    book.__annotations__["trip"] = Trip
+    booking = tool(book)
+    written = {"trip": {"legs": [["York"], ["Bath", "my own", {}]]}}
+    before, _ = booking.prepare(written)
+    seen = to_jsonable(booking.with_defaults(written, before or {}))
+    assert seen["trip"]["legs"][0] == ["York", "...", None]
+    then, _ = booking.prepare_as_seen(written, seen)
+    assert then is not None and then["trip"].legs[0].api_key == "0123456789"
+    assert then["trip"].legs[1].ticket.id == seen["trip"]["legs"][1][2]["id"]
+
+
+def test_an_approved_value_is_not_given_as_its_text() -> None:
+    @dataclasses.dataclass
+    class Dated:
+        when: Any = dataclasses.field(default_factory=lambda: next(days))
+
+    days = iter([datetime.date(2026, 1, 1), datetime.date(2026, 1, 2)])
+    seen, given, answer = approved(Dated)
+    assert seen == {"when": "2026-01-01"} and given == [] and "was not run" in answer
+
+
+def test_a_pydantic_payment_is_not_made_without_what_is_private_either() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Login(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        id: str = pydantic.Field(default_factory=lambda: uuid.uuid4().hex)
+        word: Any = pydantic.SecretStr("the usual")
+        _dry_run: bool = pydantic.PrivateAttr(default=False)
+
+    def dry_run() -> Any:
+        login = Login()
+        login._dry_run = True
+        return login
+
+    for default in (dry_run, lambda: Login(word=pydantic.SecretStr("another"))):
+        _, given, answer = approved(Login, default(), default())
+        assert given == [] and "was not run" in answer
+    seen, (login,), _ = approved(Login, Login(), Login())
+    assert seen == {"id": login.id}
+
+
+def test_a_pydantic_payment_is_the_one_the_person_saw_too() -> None:
+    pydantic = pytest.importorskip("pydantic")
+    now = datetime.datetime.now
+
+    class Payment(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        reference: uuid.UUID = pydantic.Field(default_factory=uuid.uuid4, validation_alias="ref")
+        when: datetime.datetime = pydantic.Field(default_factory=now)
+        price: decimal.Decimal = pydantic.Field(
+            default_factory=lambda: decimal.Decimal(uuid.uuid4().int % 10**6) / 100
+        )
+        tags: set[str] = {"a", "b", "c"}
+        pence: int = 10_000
+        checked: int = pydantic.Field(default=0, gt=0)
+
+        @pydantic.field_validator("pence")
+        @classmethod
+        def from_pounds(cls, pounds: int) -> int:
+            return pounds * 100
+
+    seen, (payment,), _ = approved(Payment)
+    assert payment.pence == seen["pence"] == 10_000  # and not a million
+    given = {**payment.model_dump(mode="json"), "tags": ["a", "b", "c"]}
+    given["price"] = float(payment.price)
+    given["ref"] = given.pop("reference")
+    assert seen == given
+
+
+def test_nor_do_a_pydantic_models_defaults_have_to_be_of_the_types_it_gives_them() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Item(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        sku: str
+        price: decimal.Decimal = 0  # type: ignore[assignment]
+        day: datetime.date = "2026-01-01"  # type: ignore[assignment]
+        id: str = pydantic.Field(default_factory=lambda: uuid.uuid4().hex)
+
+    class Order(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        item: Item = pydantic.Field(default_factory=lambda: Item(sku="standard"))
+
+    seen, (order,), _ = approved(Order)
+    assert seen["item"]["id"] == order.item.id
+
+
+def test_a_checkpoint_from_before_defaults_were_shown_still_resumes() -> None:
+    paused, agent = paused_payment(pay, pay)
+    record = shown_and_kept(paused)
+    del record["paused"]["waiting"][0]["shown"]
+    done = agent.resume(record, decisions={"a": True})
+    assert done.trajectory.tool_calls[0].result == ("7", 100.0)
+
+    record["paused"]["waiting"][0]["shown"] = ["7", 100.0]
+    with pytest.raises(ValueError, match="arguments must be a mapping"):
+        agent.resume(record, decisions={"a": True})
+
+
+@pytest.mark.parametrize(("limit", "outcome"), [(50, "block"), (500, "allow")])
+def test_the_recheck_sees_the_defaults_too(limit: int, outcome: str) -> None:
+    enforcer = PolicyEnforcer()
+    rule = f"tool['arguments']['amount'] > {limit}"
+    paused, agent = paused_payment(pay, pay)
+    enforcer.add_rule("limit", "A limit", rule, action="block")
+    agent.gate = GovernanceGate(policy_enforcer=enforcer)
+    done = agent.resume(shown_and_kept(paused), decisions={"a": True})
+    assert [v.outcome for v in done.decisions if v.phase == "call"] == [outcome]
+
+
+def test_a_resumed_runs_rules_see_the_defaults_of_the_calls_before_the_pause() -> None:
+    seen: list[Any] = []
+
+    class Watching(GovernanceGate):
+        def check_tool_call(
+            self, tool_name: str, arguments: Any = None, *, state: Any = None
+        ) -> Any:
+            seen.append([call["arguments"] for call in state["tool_calls"]])
+            return super().check_tool_call(tool_name, arguments, state=state)
+
+    @tool(name="pay_first")
+    def paid(order_id: str, amount: float = 100.0) -> str:
+        """Pay for an order."""
+        return "paid"
+
+    turn = tool_calls(
+        call_tool("pay_first", {"order_id": "1"}, id="a"),
+        call_tool("pay", {"order_id": "2"}, id="b"),
+    )
+    options: dict[str, Any] = {
+        "tools": [paid, tool(pay)],
+        "approve": DEFER,
+        "gate": Watching(tool_policy=ToolPolicy(require_approval=["pay"])),
+    }
+    paused = Agent(model=ScriptedProvider([turn]), **options).run("Pay")
+    agent = Agent(model=ScriptedProvider([reply("ok")]), **options)
+    agent.resume(shown_and_kept(paused), decisions={"b": True})
+    before = [{"order_id": "1", "amount": 100.0}]
+    assert seen == [[], before, before]
+
+
+def test_a_checkpoint_keeps_the_defaults_each_call_ran_with() -> None:
+    """One made afresh for each call is not the same if it is made again on resume."""
+    made, seen = itertools.count(1), []
+
+    @dataclasses.dataclass
+    class Ticket:
+        number: int = dataclasses.field(default_factory=lambda: next(made))
+
+    class Watching(GovernanceGate):
+        def check_tool_call(
+            self, tool_name: str, arguments: Any = None, *, state: Any = None
+        ) -> Any:
+            seen.append([call["arguments"] for call in state["tool_calls"]])
+            return super().check_tool_call(tool_name, arguments, state=state)
+
+    def book(ticket: Ticket) -> int:  # type: ignore[valid-type]
+        """Book a seat."""
+        return ticket.number  # type: ignore[attr-defined]
+
+    def look(at: str) -> str:
+        """Look at a seat."""
+        return "free"
+
+    book.__annotations__ = {"ticket": Ticket, "return": int}
+    first = tool_calls(
+        call_tool("book", {"ticket": {}}, id="a"),
+        call_tool("look", {"at": "1"}, id="b"),
+        call_tool("pay", {"order_id": "1"}, id="c"),
+    )
+    options: dict[str, Any] = {
+        "tools": [book, tool(pay), look],
+        "approve": DEFER,
+        "gate": Watching(tool_policy=ToolPolicy(require_approval=["pay"])),
+    }
+    paused = Agent(model=ScriptedProvider([first]), **options).run("Book, then pay")
+    record = shown_and_kept(paused)
+    kept = record["trajectory"]["tool_calls"]
+    assert [call.get("shown") for call in kept] == [
+        {"ticket": {"number": 1}},
+        None,  # it has no default to fill in
+        {"order_id": "1", "amount": 100.0},
+    ]
+    seen.clear()
+    again = tool_calls(call_tool("look", {"at": "2"}, id="d"))
+    done = Agent(model=ScriptedProvider([again, reply("ok")]), **options).resume(
+        record, decisions={"c": True}
+    )
+    before = [{"ticket": {"number": 1}}, {"at": "1"}]
+    assert seen == [before, [*before, {"order_id": "1", "amount": 100.0}]]
+    assert done.trajectory.tool_calls[0].arguments == {"ticket": {}}  # as the model made it
+    assert next(made) == 2
+
+    kept[0]["shown"] = ["1"]
+    with pytest.raises(ValueError, match="shown arguments must be a mapping"):
+        Agent(model=ScriptedProvider([]), **options).resume(record, decisions={"c": True})
+
+
 # -- deferred tools -----------------------------------------------------------------------
+
+
+def test_whoever_answers_a_deferred_call_is_given_its_defaults() -> None:
+    @tool(deferred=True)
+    def pay_by_hand(order_id: str, amount: float = 100.0) -> str:
+        """Pay for an order, in the office."""
+        raise AssertionError("a deferred tool is never called")
+
+    turn = tool_calls(call_tool("pay_by_hand", {"order_id": "7"}, id="a"))
+    model = ScriptedProvider([turn, reply("ok")])
+    agent = Agent(
+        model=model, tools=[pay_by_hand], gate=gate(require_approval=["pay_by_hand"]), approve=DEFER
+    )
+    asked = agent.run("Pay for order 7")
+    waiting = agent.resume(asked, decisions={"a": True})
+    whole = {"order_id": "7", "amount": 100.0}
+    assert [(p.kind, p.arguments) for p in asked.pending] == [("approval", whole)]
+    assert [(p.kind, p.arguments) for p in waiting.pending] == [("deferred", whole)]
+    assert agent.resume(waiting, results={"a": "paid"}).output == "ok"
 
 
 def test_a_deferred_result_goes_through_the_hooks_and_the_result_check() -> None:
@@ -804,6 +1498,67 @@ def test_max_seconds_bounds_each_stretch_and_waiting_is_not_counted() -> None:
     assert done.stop_reason == "end_turn"
     assert paused.duration_s == paused.checkpoint.state().duration_s  # type: ignore[union-attr]
     assert paused.duration_s < done.duration_s <= paused.duration_s + took
+
+
+@pytest.mark.parametrize(
+    ("name", "given", "options", "said", "verdicts"),
+    [
+        ("pay", {"decisions": {"a": True}}, {}, "It had started, so it may have", [True]),
+        ("pay", {"decisions": {"a": True}}, {"slow_check": True}, "was not run: it did", [False]),
+        (
+            "ask",
+            {"results": {"a": "paid"}},
+            {"after_tool": True},
+            "answer was not read: it",
+            [None],
+        ),
+        ("ask", {"results": {"a": "paid"}}, {"no_time": True}, "answer was not read: the", [None]),
+        ("pay", {"decisions": {"a": True}}, {"no_time": True}, "was not run: the run's", [False]),
+    ],
+)
+def test_a_resumed_call_the_time_limit_stops_is_said_to_have_run_if_it_did(
+    name: str, given: dict[str, Any], options: dict[str, bool], said: str, verdicts: list[Any]
+) -> None:
+    """A deferred call that somebody has answered counts as one that ran."""
+    resumed: list[bool] = []
+
+    async def never(*args: Any) -> Any:
+        await asyncio.sleep(30)
+
+    class SlowGate(GovernanceGate):
+        async def acheck_tool_call(self, *args: Any, **kw: Any) -> Any:
+            if resumed and options.get("slow_check"):
+                await never()
+            return await super().acheck_tool_call(*args, **kw)
+
+    @tool(needs_approval=True)
+    async def pay(order_id: str) -> str:
+        """Pay for an order."""
+        return str(await never())
+
+    @tool(deferred=True)
+    def ask(order_id: str) -> str:
+        """Ask the office to pay for an order."""
+        raise AssertionError("a deferred tool is never called")
+
+    agent = Agent(
+        model=ScriptedProvider([tool_calls(call_tool(name, {"order_id": "7"}, id="a"))]),
+        tools=[pay, ask],
+        gate=SlowGate(),
+        approve=DEFER,
+        hooks=Hooks(after_tool=never) if options.get("after_tool") else (),
+    )
+    paused = agent.run("Pay for order 7")
+    resumed.append(True)
+    agent.max_seconds = 0.0 if options.get("no_time") else 0.3
+    done = agent.resume(paused, **given)
+    (call,) = done.trajectory.tool_calls
+    assert done.stop_reason == "timeout" and said in call.result
+    assert call.arguments == {"order_id": "7"}
+    assert [v.approved for v in done.decisions if v.phase == "call"] == verdicts
+    (made,) = done.messages[1].tool_calls
+    (answer,) = done.messages[2].tool_results
+    assert made.arguments == {"order_id": "7"} and answer.content == call.result and answer.is_error
 
 
 def test_the_taint_carries_on_and_the_recheck_sees_it() -> None:

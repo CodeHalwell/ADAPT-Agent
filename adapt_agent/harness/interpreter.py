@@ -71,6 +71,7 @@ from adapt_agent.harness.tools import (
     ToolDefinitionError,
     ToolFailed,
     as_tool,
+    hidden,
     render_result,
     resolve,
     signature_params,
@@ -624,7 +625,7 @@ def stub(tool: Tool) -> str:
     listed: list[str] = []
     notes: list[str] = []
     for name, field in (schema.get("properties") or {}).items():
-        default = "" if name in required else f" = {default_text(defaults.get(name, ...))}"
+        default = "" if name in required else f" = {default_text(name, defaults.get(name, ...))}"
         listed.append(f"{name}: {hint(field, schema)}{default}")
         if isinstance(field, Mapping) and field.get("description"):
             notes.append(f"{name}: {field['description']}")
@@ -637,9 +638,10 @@ def stub(tool: Tool) -> str:
     return f"def {tool.name}({', '.join(listed)}){arrow}:\n{body}"
 
 
-def default_text(default: Any) -> str:
+def default_text(name: str, default: Any) -> str:
+    """``default`` as the signature shows it; not one that looks like a secret."""
     simple = default is None or isinstance(default, (str, int, float))
-    return repr(default) if simple else "..."
+    return repr(default) if simple and not hidden(name, default) else "..."
 
 
 def return_hint(fn: Callable[..., Any]) -> str | None:

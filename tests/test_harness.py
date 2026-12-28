@@ -11,10 +11,20 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import datetime
+import decimal
 import enum
+import itertools
 import json
+import logging
+import re
 import time
-from typing import Annotated, Any, Literal, Optional, TypedDict
+import uuid
+from collections import deque
+from collections.abc import Iterable
+from pathlib import PurePosixPath
+from types import SimpleNamespace
+from typing import Annotated, Any, ClassVar, Literal, NamedTuple, Optional, TypedDict
 
 import pytest
 
@@ -342,6 +352,16 @@ def test_validation_keywords() -> None:
     ]
 
 
+def test_a_true_in_a_list_or_an_object_is_not_a_1_either() -> None:
+    schema = {"properties": {"e": {"enum": [[True], {"a": 0}]}, "c": {"const": {"a": [False]}}}}
+    assert validate(schema, {"e": [True], "c": {"a": [False]}}) == []
+    assert validate(schema, {"e": {"a": 0.0}}) == []
+    assert validate(schema, {"e": [1], "c": {"a": [0]}}) == [
+        'e: must be one of [[true], {"a": 0}]',
+        'c: must be {"a": [false]}',
+    ]
+
+
 def test_arguments_are_converted_to_the_annotated_types() -> None:
     @tool
     def ship(address: Address, colour: Colour, size: int, pair: tuple[int, int]) -> str:
@@ -580,6 +600,1658 @@ def test_an_async_approver_sees_the_decision_and_the_call() -> None:
     )
     agent.run("go")
     assert seen == [("act", {"target": "x"})] and spy.calls
+
+
+# -- the loop: the arguments a call leaves out ------------------------------------------
+
+
+def shown_to_approver(tool: Tool, arguments: dict[str, Any]) -> Any:
+    """What an approver sees of one call to ``tool``."""
+    seen: list[Any] = []
+    model = ScriptedProvider([tool_calls((tool.name, arguments)), reply("ok")])
+    gate = GovernanceGate(tool_policy=ToolPolicy(require_approval=[tool.name]))
+    Agent(
+        model=model, tools=[tool], gate=gate, approve=lambda _, call: seen.append(call.arguments)
+    ).run("go")
+    (arguments,) = seen
+    return arguments
+
+
+def test_an_approver_sees_the_defaults_a_call_leaves_out() -> None:
+    """It was shown an order and asked to say yes; the tool then paid 100."""
+    seen: list[Any] = []
+    paid: list[Any] = []
+
+    @tool(needs_approval=True)
+    def pay(order_id: str, amount: float = 100.0, note: str = None) -> str:  # type: ignore[assignment]
+        """Pay for an order."""
+        paid.append((order_id, amount, note))
+        return "paid"
+
+    def approve(decision: Any, call: ToolUseBlock) -> bool:
+        seen.append(call.arguments)
+        return True
+
+    agent, model = make_agent(
+        [tool_calls(("pay", {"order_id": "7"})), reply("ok")], tools=[pay], approve=approve
+    )
+    result = agent.run("go")
+    assert seen == [{"order_id": "7", "amount": 100.0, "note": None}] and paid == [
+        ("7", 100.0, None)
+    ]
+    # The record and the conversation keep the call as the model made it.
+    assert [call.arguments for call in result.trajectory.tool_calls] == [{"order_id": "7"}]
+    assert model.requests[1].messages[1].tool_calls[0].arguments == {"order_id": "7"}
+
+
+@pytest.mark.parametrize("arguments", [{"service": "api"}, {"service": "api", "env": "production"}])
+@pytest.mark.parametrize(
+    ("condition", "blocks"),
+    [
+        ("tool['arguments']['env'] == 'production'", True),
+        ("tool['arguments']['env'] in ['production', 'staging']", True),
+        ("tool['arguments']['env'] == 'test'", False),
+        ("tool['arguments']['replicas'] > 2", True),
+        ("tool['arguments']['replicas'] > 50", False),  # and not refused for want of a number
+    ],
+)
+def test_a_rule_reads_the_default_of_an_argument_left_out(
+    condition: str, blocks: bool, arguments: dict[str, Any]
+) -> None:
+    ran: list[str] = []
+
+    @tool
+    def deploy(service: str, env: str = "production", replicas: int = 3) -> str:
+        """Deploy a service."""
+        ran.append(env)
+        return "deployed"
+
+    enforcer = PolicyEnforcer()
+    enforcer.add_rule("limit", "A limit", condition, action="block")
+    agent, _ = make_agent(
+        [tool_calls(("deploy", arguments)), reply("ok")],
+        tools=[deploy],
+        gate=GovernanceGate(policy_enforcer=enforcer),
+    )
+    assert bool(agent.run("go").blocked) is blocks
+    assert ran == ([] if blocks else ["production"])
+
+
+def test_a_rule_reads_the_defaults_of_the_calls_before_it() -> None:
+    """A limit on what a run spends in all has to count what each call spent."""
+
+    class Allowance(GovernanceGate):
+        def check_tool_call(
+            self, tool_name: str, arguments: Any = None, *, state: Any = None
+        ) -> Any:
+            spent = sum(call["arguments"].get("amount", 0) for call in state["tool_calls"])
+            if spent + arguments["amount"] > 250:
+                return self._decision("block", tool_name, ["allowance"])
+            return super().check_tool_call(tool_name, arguments, state=state)
+
+    @tool(parallel_safe=True)
+    def pay(order_id: str, amount: float = 100.0) -> str:
+        """Pay for an order."""
+        return "paid"
+
+    calls = [("pay", {"order_id": str(n)}) for n in range(4)]
+    one_by_one = [*(tool_calls(call) for call in calls), reply("ok")]
+    for script in (one_by_one, [tool_calls(*calls), reply("ok")]):
+        agent, _ = make_agent(script, tools=[pay], gate=Allowance())
+        outcomes = [v.outcome for v in agent.run("go").decisions if v.phase == "call"]
+        assert outcomes == ["allow", "allow", "block", "block"]
+
+
+def test_a_rule_is_shown_the_default_an_earlier_call_ran_with() -> None:
+    """One made afresh for each call cannot be worked out again, and is not made again."""
+    made, ran, seen = itertools.count(1), [], []
+
+    @dataclasses.dataclass
+    class Ticket:
+        number: int = dataclasses.field(default_factory=lambda: next(made))
+
+    class Watching(GovernanceGate):
+        def check_tool_call(
+            self, tool_name: str, arguments: Any = None, *, state: Any = None
+        ) -> Any:
+            before = [call["arguments"]["ticket"]["number"] for call in state["tool_calls"]]
+            seen.append((before, arguments["ticket"]["number"]))
+            return super().check_tool_call(tool_name, arguments, state=state)
+
+    def book(ticket: Ticket) -> str:  # type: ignore[valid-type]
+        """Book a seat."""
+        ran.append(ticket.number)  # type: ignore[attr-defined]
+        return "booked"
+
+    book.__annotations__ = {"ticket": Ticket, "return": str}
+    calls = [("book", {"ticket": {}})] * 3
+    one_by_one = [*(tool_calls(call) for call in calls), reply("ok")]
+    for script in (one_by_one, [tool_calls(*calls), reply("ok")]):
+        agent, _ = make_agent(script, tools=[tool(book, parallel_safe=True)], gate=Watching())
+        agent.run("go")
+    assert seen == [([], 1), ([1], 2), ([1, 2], 3), ([], 4), ([4], 5), ([4, 5], 6)]
+    assert sorted(ran) == [1, 2, 3, 4, 5, 6]
+
+
+@dataclasses.dataclass
+class Line:
+    sku: str
+    quantity: int = 100
+    to: list[str] = dataclasses.field(default_factory=lambda: ["all"])
+    key: str = dataclasses.field(default="hush", repr=False)
+
+
+@dataclasses.dataclass
+class Parcel:
+    line: Line = dataclasses.field(default_factory=lambda: Line("a"))
+    others: list[Line] = dataclasses.field(default_factory=lambda: [Line("b", 2)])
+    pin: str = dataclasses.field(default="1234", repr=False)
+    label: str = dataclasses.field(default="made later", init=False)
+
+
+#: What is shown of a parcel with nothing in it given: no key, no pin and no label.
+PARCEL = {
+    "line": {"sku": "a", "quantity": 100, "to": ["all"]},
+    "others": [{"sku": "b", "quantity": 2, "to": ["all"]}],
+}
+
+
+class Basket:
+    """Stands in for a Pydantic model, whose own fields may have defaults."""
+
+    model_fields = {
+        name: SimpleNamespace(repr=True, exclude=None, validation_alias=alias)
+        for name, alias in (("sku", None), ("quantity", "Quantity"))
+    }
+
+    def __init__(self, sku: str, quantity: int):
+        self.sku, self.quantity = sku, quantity
+
+    @classmethod
+    def model_json_schema(cls) -> dict[str, Any]:
+        fields = {"sku": {"type": "string"}, "Quantity": {"type": "integer", "default": 100}}
+        return {"type": "object", "properties": fields, "required": ["sku"]}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Basket:
+        return cls(value["sku"], value.get("Quantity", 100))
+
+
+@pytest.mark.parametrize(
+    ("hint", "written", "seen"),
+    [
+        (Line, {"sku": "a"}, {"sku": "a", "quantity": 100, "to": ["all"]}),
+        (Line, {"sku": "a", "quantity": 1}, {"sku": "a", "quantity": 1, "to": ["all"]}),
+        (Line | None, {"sku": "a"}, {"sku": "a", "quantity": 100, "to": ["all"]}),
+        (Basket, {"sku": "a"}, {"sku": "a", "Quantity": 100}),
+        (Basket, {"sku": "a", "Quantity": 1}, {"sku": "a", "Quantity": 1}),
+        (
+            list[Line],
+            [{"sku": "a", "to": []}, {"sku": "b", "quantity": 1}],
+            [
+                {"sku": "a", "to": [], "quantity": 100},
+                {"sku": "b", "quantity": 1, "to": ["all"]},
+            ],
+        ),
+        (Parcel, {}, PARCEL),
+        (Parcel, {"line": {"sku": "z"}}, {**PARCEL, "line": {**PARCEL["line"], "sku": "z"}}),
+        (dict[str, Basket], {"x": {"sku": "a"}}, {"x": {"sku": "a", "Quantity": 100}}),
+        (dict, {"sku": "a", "note": None}, {"sku": "a", "note": None}),
+        (list[int], [1, 2], [1, 2]),
+    ],
+)
+def test_an_approver_sees_the_defaults_inside_an_argument(
+    hint: Any, written: Any, seen: Any
+) -> None:
+    def buy(order: hint) -> str:  # type: ignore[valid-type]
+        """Buy something."""
+        return "bought"
+
+    buy.__annotations__ = {"order": hint, "return": str}
+    assert shown_to_approver(tool(buy), {"order": written}) == {"order": seen}
+
+
+def test_a_field_kept_to_itself_is_not_shown_when_the_whole_argument_is_left_out() -> None:
+    @tool
+    def send(parcel: Parcel = Parcel()) -> str:  # noqa: B008
+        """Send a parcel."""
+        return "sent"
+
+    assert shown_to_approver(send, {}) == {"parcel": PARCEL}
+
+
+@pytest.mark.parametrize("written", [{}, {"login": {}}])
+@pytest.mark.parametrize("has_client", [False, True])
+def test_a_pydantic_models_own_fields_are_kept_back_too(written: Any, has_client: bool) -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Pin(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        digits: int = 4
+        code: str = pydantic.Field(default="1234", repr=False)
+
+    class Login(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        user: str = pydantic.Field(default="me", alias="User")
+        code: str = pydantic.Field(default="5678", alias="Code", repr=False)
+        word: Any = pydantic.SecretStr("hunter2")
+        pins: list[Any] = pydantic.Field(default_factory=lambda: [Pin(), Pin(digits=6)])
+        line: Any = pydantic.Field(default_factory=lambda: Line("a"))
+        # With a client in it, the model cannot be written as JSON in one go.
+        client: Any = pydantic.Field(default_factory=object if has_client else str)
+
+    def enter(login: Login = Login()) -> str:  # type: ignore[valid-type]  # noqa: B008
+        """Log in."""
+        return "in"
+
+    enter.__annotations__["login"] = Login
+    line = {"sku": "a", "quantity": 100, "to": ["all"]}
+    seen = {"User": "me", "pins": [{"digits": 4}, {"digits": 6}], "line": line}
+    empty = {} if has_client else {"client": ""}
+    assert shown_to_approver(tool(enter), written) == {"login": {**seen, **empty}}
+
+
+def noted(**said: Any) -> SimpleNamespace:
+    """What Pydantic notes of a field, as far as the harness looks at it."""
+    return SimpleNamespace(**{"repr": True, "exclude": None, "validation_alias": None, **said})
+
+
+class StandIn:
+    """Stands in for a Pydantic model, as far as the harness looks at one. A
+    subclass has its ``defaults``, and in ``notes`` what it says of a field."""
+
+    defaults: dict[str, Any] = {}
+    notes: dict[str, dict[str, Any]] = {}
+    model_fields: dict[str, Any] = {}
+
+    def __init_subclass__(cls) -> None:
+        cls.model_fields = {name: noted(**cls.notes.get(name, {})) for name in cls.defaults}
+
+    def __init__(self, **values: Any):
+        self.__dict__.update({**self.defaults, **values})
+        self.model_fields_set = set(values)
+        self.model_extra = {name: values[name] for name in values if name not in self.defaults}
+
+    @classmethod
+    def model_json_schema(cls) -> dict[str, Any]:
+        return {"type": "object"}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(**value)
+
+
+class Server(StandIn):
+    """It has a JSON form of its own, which is not what a tool gets."""
+
+    several = [SimpleNamespace(path=["place", 0]), SimpleNamespace(path=["area"]), "region"]
+    defaults = {
+        "env": "production",
+        "zone": "north",
+        "api_key": "0123456789",
+        "out": "kept back",
+        "card": "4111 1234",
+        "price": 5,
+    }
+    notes = {
+        "env": {"validation_alias": "environment"},
+        "zone": {"validation_alias": SimpleNamespace(choices=several)},
+        "api_key": {"validation_alias": "ak"},
+        "out": {"exclude": True},
+    }
+
+    def model_dump(self, **options: Any) -> Any:
+        return {**self.defaults, "card": "**** 1234", "price": "5 pounds"}
+
+
+class ServerWithClient(Server):
+    """With an object in it that JSON has no form for, it has no form as a whole."""
+
+    defaults = {**Server.defaults, "client": object()}
+
+
+def handles(hint: Any, default: Any = None) -> Tool:
+    """A tool whose one argument is a ``hint``, left out by default if ``default`` is given."""
+
+    def handle(order: Any = default) -> str:
+        """Handle an order."""
+        return "done"
+
+    if default is None:
+        handle = lambda order: "done"  # noqa: E731
+    handle.__annotations__ = {"order": hint, "return": str}
+    return tool(name="handle", description="Handle an order.")(handle)
+
+
+@pytest.mark.parametrize("model", [Server, ServerWithClient])
+@pytest.mark.parametrize("written", [{}, {"order": {}}, {"order": {"environment": None}}])
+def test_a_models_defaults_have_the_names_its_schema_gives_them(model: Any, written: Any) -> None:
+    """A rule is written with the names the model is told. Under another one,
+    the default is not there to be checked, nor is it if it is masked, or if a
+    price is not a number."""
+    seen = {"environment": "production", "area": "north", "card": "4111 1234", "price": 5}
+    assert shown_to_approver(handles(model, model()), written) == {"order": seen}
+
+
+def test_a_value_a_model_was_given_beyond_its_fields_is_shown() -> None:
+    assert shown_to_approver(handles(Server, Server(more=1)), {})["order"]["more"] == 1
+
+
+@dataclasses.dataclass(frozen=True)
+class Row:
+    sku: str
+    quantity: int = 100
+
+
+class RowModel(StandIn):
+    defaults = {"sku": "", "quantity": 100, "size": {"wide": 1}}
+
+
+class SortsItsRows(StandIn):
+    defaults = {"rows": []}
+    row: Any = RowModel
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        rows = [cls.row.model_validate(row) for row in value["rows"]]
+        return cls(rows=sorted(rows, key=lambda row: [getattr(row, name) for name in row.defaults]))
+
+
+class PricedRow(StandIn):
+    """Its price depends on what it is."""
+
+    defaults = {"sku": "", "price": 0, "note": "none"}
+
+    def __init__(self, **values: Any):
+        super().__init__(**{"price": {"a": 11, "b": 10}.get(values["sku"].lower()), **values})
+        self.model_fields_set = set(values)
+
+
+class LoudRow(PricedRow):
+    def __init__(self, **values: Any):
+        super().__init__(**{**values, "sku": values["sku"].upper()})
+
+
+class SortsPrices(SortsItsRows):
+    row = PricedRow
+
+
+class SortsAndShouts(SortsItsRows):
+    row = LoudRow
+
+
+def rows_of(hint: Any, written: list[Any]) -> Any:
+    """What an approver sees of ``written``, the rows of one order."""
+    nested = isinstance(hint, type) and hasattr(hint, "model_validate")
+    order = {"rows": written} if nested else written
+    seen = shown_to_approver(handles(hint), {"order": order})["order"]
+    return seen["rows"] if nested else seen
+
+
+def test_an_item_that_has_moved_is_shown_its_own_defaults() -> None:
+    """Shown by its place, "b" had the quantity of "a", 1, where the tool got 100."""
+    written = [{"sku": "b"}, {"sku": "a", "quantity": 1}, {"sku": "a"}]
+    seen = [{"size": {"wide": 1}, "quantity": 100, **row} for row in written]
+    assert rows_of(SortsItsRows, written) == seen
+
+
+@pytest.mark.parametrize("hint", [SortsPrices, SortsAndShouts])
+def test_an_item_that_has_moved_is_shown_the_price_that_is_its_own(hint: Any) -> None:
+    """Each gave the same fields, so nothing but their values tells them apart,
+    and those are not what was written where the row's class converts them."""
+    assert rows_of(hint, [{"sku": "b"}, {"sku": "a"}]) == [
+        {"sku": "b", "price": 10, "note": "none"},
+        {"sku": "a", "price": 11, "note": "none"},
+    ]
+
+
+def test_an_item_that_could_be_two_of_them_is_the_one_with_its_defaults() -> None:
+    written = [{"sku": "a", "price": 11}, {"sku": "a", "note": "in"}]
+    assert rows_of(SortsPrices, written) == [
+        {**written[0], "note": "none"},
+        {**written[1], "price": 11},
+    ]
+
+
+def test_an_order_that_has_moved_is_shown_its_own_defaults_too() -> None:
+    """Some of its rows gave a price. Those that did not have one by now, which
+    is not what tells the orders apart."""
+
+    class Order(SortsPrices):
+        defaults = {"place": "", "rows": [], "fee": 0}
+
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            rows = super().model_validate(value).rows
+            fresh = [setattr(row, "note", next(notes)) for row in rows if row.note == "none"]
+            assert fresh
+            return cls(place=value["place"].upper(), rows=rows, fee=len(value["place"]))
+
+    class Orders(SortsItsRows):
+        row = Order
+
+    notes = (f"note {n}" for n in itertools.count())
+    rows = [{"sku": "a"}, {"sku": "b", "note": "given"}]
+    written = [{"place": place, "rows": rows} for place in ("the north", "a town")]
+    assert [order["fee"] for order in rows_of(Orders, written)] == [9, 6]
+
+
+def test_rows_told_apart_by_something_private_are_shown_their_own_defaults() -> None:
+    class Keyed(StandIn):
+        defaults = {"pin": "", "price": 0}
+        notes = {"pin": {"repr": False}}
+
+        def __init__(self, **values: Any):
+            super().__init__(**{"price": int(values["pin"]), **values})
+
+    class Several(SortsItsRows):
+        row = Keyed
+
+    written = [{"pin": "2"}, {"pin": "1"}]
+    assert rows_of(Several, written) == [{"pin": "2", "price": 2}, {"pin": "1", "price": 1}]
+
+
+def test_items_that_their_list_has_changed_are_shown_the_defaults_in_their_place() -> None:
+    class Renames(SortsPrices):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            order = super().model_validate(value)
+            order.rows[-1].sku, order.rows[-1].note = "another", "changed"
+            return order
+
+    for skus in ("ab", "aa", "aab"):
+        seen = rows_of(Renames, [{"sku": sku} for sku in skus])
+        assert [row["note"] for row in seen] == ["none"] * (len(skus) - 1) + ["changed"]
+
+
+def test_an_item_that_a_model_adds_is_not_one_that_the_call_wrote() -> None:
+    class Adds(SortsItsRows):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            return cls(rows=[*super().model_validate(value).rows, RowModel(sku="insurance")])
+
+    assert rows_of(Adds, [{"sku": "a"}]) == [{"sku": "a", "quantity": 100, "size": {"wide": 1}}]
+
+
+def test_rows_with_an_id_made_for_each_are_shown_one_each() -> None:
+    class Numbered(StandIn):
+        defaults = {"sku": "", "id": ""}
+
+        def __init__(self, **values: Any):
+            super().__init__(**{"id": f"id {next(ids)}", **values})
+
+    class Several(SortsItsRows):
+        row = Numbered
+
+    class WithoutTheLast(Several):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            order = super().model_validate(value)
+            order.rows[-1].sku = "another"
+            return order
+
+    ids = itertools.count(1)
+    written = [{"sku": "b"}, {"sku": "a"}, {"sku": "a", "id": "given"}, {"sku": "a"}]
+    for hint in (Several, WithoutTheLast):
+        seen = [row["id"] for row in rows_of(hint, written)]
+        assert seen[2] == "given" and len({*seen}) == 4
+
+
+class Pay(NamedTuple):
+    order: str
+    amount: int = 100
+    api_key: str = "0123456789"
+
+
+class Pays(StandIn):
+    defaults = {"pay": Pay("9")}
+
+    def __init__(self, **values: Any):
+        super().__init__(**{name: Pay(*items) for name, items in values.items()})
+
+
+def test_the_defaults_of_a_named_tuple_are_shown() -> None:
+    """Its items have names, so a secret among them can be told."""
+    written = {"order": {"pay": ["7"]}}
+    assert shown_to_approver(handles(Pays), written) == {"order": {"pay": ["7", 100, "..."]}}
+    assert shown_to_approver(handles(Pays), {"order": {}}) == {"order": {"pay": ["9", 100, "..."]}}
+    mine = {"order": {"pay": ["7", 5, "my own key"]}}
+    assert shown_to_approver(handles(Pays), mine) == mine
+
+
+def test_a_list_that_becomes_a_shorter_named_tuple_is_shown_as_it_was_written() -> None:
+    class Span(NamedTuple):
+        low: int
+        high: int
+
+    class Spans(StandIn):
+        defaults = {"span": Span(0, 1)}
+
+        def __init__(self, **values: Any):
+            super().__init__(span=Span(min(values["span"]), max(values["span"])))
+
+    assert rows_of(list[Spans], [{"span": [3, 1, 2]}]) == [{"span": [3, 1, 2]}]
+
+
+def test_the_items_of_a_set_are_shown_with_their_defaults() -> None:
+    written = [row for sku in "abcdefgh" for row in ({"sku": sku}, {"sku": sku, "quantity": 1})]
+    assert rows_of(set[Row], written) == [{"quantity": 100, **row} for row in written]
+    assert (
+        rows_of(set[Row], [{"sku": "a"}, {"sku": "a", "quantity": 100}])
+        == [{"sku": "a", "quantity": 100}] * 2
+    )
+
+
+def test_an_item_that_its_list_has_only_once_is_shown_its_own_defaults() -> None:
+    class Once(StandIn):
+        defaults = {"rows": []}
+
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            rows = {Row(**row) for row in value["rows"] if row["sku"] != "gone"}
+            return cls(rows=sorted(rows, key=lambda row: row.quantity))
+
+    written = [{"sku": "a"}, {"sku": "a", "quantity": 100}, {"sku": "a", "quantity": 1}]
+    assert [row["quantity"] for row in rows_of(Once, written)] == [100, 100, 1]
+    gone = {"sku": "gone", "quantity": 5}
+    assert [row["quantity"] for row in rows_of(Once, [*written, gone])] == [100, 100, 1, 5]
+
+
+@dataclasses.dataclass(frozen=True)
+class Stock:
+    sku: str = "a"
+    quantity: int = 1
+    place: str = "north"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "place", self.place.lower())
+
+
+def test_an_item_that_is_another_ones_double_is_shown_the_same_defaults() -> None:
+    """A set has one of them. The last was shown the "b" that nobody had taken yet."""
+    full = {"sku": "a", "quantity": 1, "place": "north"}
+    bs = [{"sku": "b"}, {"sku": "b", "quantity": 2}, {"sku": "b", "quantity": 3}]
+    for written in (
+        [*bs, {"sku": "a"}, {"quantity": 1}],
+        [*bs[:1], {"sku": "a", "place": "North"}, {"quantity": 1, "place": "north"}],
+    ):
+        assert rows_of(set[Stock], written) == [{**full, **row} for row in written]
+
+
+def test_an_item_that_says_null_is_shown_its_own_defaults() -> None:
+    class Backwards(SortsItsRows):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            return cls(rows=[PricedRow.model_validate(row) for row in value["rows"]][::-1])
+
+    written = [{"sku": "a"}, {"sku": "a", "note": None}]
+    assert rows_of(Backwards, written) == [
+        {"sku": "a", "price": 11, "note": "none"},
+        {"sku": "a", "price": 11, "note": None},
+    ]
+
+
+class Guest(StandIn):
+    """One for whom ``null`` is a seat like any other, and one whose is found then."""
+
+    defaults = {"name": "", "seat": None, "id": 0}
+
+    def __init__(self, **values: Any):
+        name, seat, number = values["name"].upper(), values.get("seat"), next(numbers)
+        seat = seat or (None if name == "BOB" else f"seat {number}")
+        super().__init__(**{**values, "name": name, "seat": seat, "id": number})
+
+
+class Guests(SortsItsRows):
+    row = Guest
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(rows=super().model_validate(value).rows[::-1])
+
+
+numbers = itertools.count()
+
+
+@pytest.mark.parametrize("last", [2, 3])
+def test_an_item_whose_null_a_default_stood_in_for_is_shown_that(last: int) -> None:
+    """It was taken for the one that has none, or could not be found."""
+    written = [{"name": "ann", "seat": None}, {"name": "bob"}, {"name": "cid", "seat": None}]
+    seen = rows_of(Guests, written[:last])
+    first = min(row["id"] for row in seen)
+    seats = [f"seat {first}", None, f"seat {first + 2}"]
+    full = [{**written[n], "seat": seats[n], "id": first + n} for n in range(last)]
+    assert seen == full
+
+
+def test_an_item_with_the_value_that_anothers_became_is_not_taken_for_it() -> None:
+    class InPence(StandIn):
+        defaults = {"price": 0, "fee": 0}
+
+        def __init__(self, **values: Any):
+            super().__init__(price=values["price"] * 100, fee=values["price"])
+
+    class Prices(Guests):
+        row = InPence
+
+    written = [{"price": 1}, {"price": 100}]
+    assert rows_of(Prices, written) == [{"price": 1, "fee": 1}, {"price": 100, "fee": 100}]
+
+
+@dataclasses.dataclass(frozen=True)
+class Seat:
+    """Each that is made is noted, as one may take a ticket from a roll."""
+
+    name: str
+    zone: int = 0
+    row: str | None = None
+    made: ClassVar[list[Any]] = []
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", self.name.strip())
+        object.__setattr__(self, "row", self.row and self.row.upper())
+        self.made.append(self)
+
+
+class Booking(StandIn):
+    defaults = {"rows": []}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        given = [{key: row[key] for key in row if row[key] is not None} for row in value["rows"]]
+        return cls(rows=[Seat(**{"row": f"{n}", **row}) for n, row in enumerate(given)])
+
+
+class FromTheBack(Booking):
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(rows=super().model_validate(value).rows[::-1])
+
+
+def test_seats_in_doubt_are_shown_as_they_are() -> None:
+    """Their names were converted, so they have to be made again to be told."""
+
+    class ByName(Booking):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            rows = super().model_validate(value).rows
+            return cls(rows=sorted(rows, key=lambda row: row.name))
+
+    in_place = [{"name": "ann "}, {"name": "ann ", "zone": 0}, {"name": "ann ", "zone": 1}]
+    assert [row["row"] for row in rows_of(Booking, in_place)] == ["0", "1", "2"]
+    not_in_place = [{"name": "bob ", "zone": 0}, {"name": "ann "}]
+    assert [row["row"] for row in rows_of(ByName, not_in_place)] == ["0", "1"]
+    two = [{"name": "bob "}, {"name": "ann "}, {"name": " ann"}]
+    assert sorted(row["row"] for row in rows_of(FromTheBack, two)) == ["0", "1", "2"]
+    vague = [{"name": "bob "}, {"name": "ann "}, {"name": "ann ", "row": "a"}]
+    assert [row["row"] for row in rows_of(FromTheBack, vague)] == ["0", "1", "a"]
+
+
+@dataclasses.dataclass
+class Ring:
+    """Its size comes from its corners, of which it adds the first at the end."""
+
+    corners: list[int]
+    size: int = 0
+
+    def __post_init__(self) -> None:
+        self.corners = [*self.corners, self.corners[0]]
+        self.size = self.size or int("".join(map(str, self.corners)))
+
+
+@dataclasses.dataclass
+class Trip:
+    stops: list[dict[str, Any]]
+    size: int = 0
+
+    def __post_init__(self) -> None:
+        self.size = self.size or sum(ord(stop["town"]) * stop["nights"] for stop in self.stops)
+
+
+@dataclasses.dataclass
+class Answer:
+    sure: Any
+    size: int = 0
+
+    def __post_init__(self) -> None:
+        self.size = self.size or (2 if self.sure is True else 1)
+
+
+class Boxes(StandIn):
+    """It takes a name that it does not keep, as one that a field had before."""
+
+    defaults = {"sku": "", "size": 0}
+
+    def __init__(self, **values: Any):
+        packs = values.pop("packs", 1)
+        super().__init__(**{"size": packs * 6, **values})
+
+
+class Flipped(StandIn):
+    defaults = {"name": "", "path": [], "size": 0}
+
+    def __init__(self, **values: Any):
+        name, path = values["name"].upper(), values["path"][::-1]
+        super().__init__(name=name, path=path, size=ord(name))
+
+
+@pytest.mark.parametrize(
+    "kind, written, sizes",
+    [
+        (Ring, [{"corners": [2, 1]}, {"corners": [1, 2]}], [212, 121]),
+        (Ring, [{"corners": [1]}, {"corners": [1, 1]}], [11, 111]),
+        (Answer, [{"sure": 1}, {"sure": True}], [1, 2]),
+        (Boxes, [{"sku": "a", "packs": 1}, {"sku": "a", "packs": 2}], [6, 12]),
+        (Flipped, [{"name": "a", "path": [1, 2]}, {"name": "b", "path": [2, 1]}], [65, 66]),
+        (
+            Trip,
+            [
+                {"stops": [{"town": "A", "nights": 1}, {"town": "B", "nights": 2}]},
+                {"stops": [{"town": "A", "nights": 2}, {"town": "B", "nights": 1}]},
+            ],
+            [197, 196],
+        ),
+    ],
+)
+@pytest.mark.parametrize("sign", [1, -1])
+def test_rows_that_differ_only_in_how_it_is_put_are_shown_their_own_size(
+    kind: Any, written: Any, sizes: Any, sign: int
+) -> None:
+    """The values were the same, though not in their order, their number or which
+    of them go together, and each row was shown the size of the other."""
+
+    class BySize(StandIn):
+        defaults = {"rows": []}
+
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            rows = [kind(**row) for row in value["rows"]]
+            return cls(rows=sorted(rows, key=lambda row: sign * row.size))
+
+    assert [row["size"] for row in rows_of(BySize, written)] == sizes
+
+
+class Secret:
+    """Masks what it holds, as Pydantic's ``SecretStr`` does."""
+
+    def __init__(self, held: str):
+        self.held = held
+
+    def __str__(self) -> str:
+        return "**********"
+
+    def __repr__(self) -> str:
+        return f"Secret('{self}')"
+
+    def get_secret_value(self) -> str:
+        return self.held
+
+
+class Parcels(StandIn):
+    """Its rows are numbered as they are made, and then turned round."""
+
+    defaults = {"rows": []}
+    numbers: ClassVar[Any] = None
+
+    class Parcel(StandIn):
+        #: More than there is room for, before all that a call gives.
+        codes = tuple({"code": n} for n in range(10_000))
+        defaults = {"codes": codes, "sku": "", "box": {"wide": 1}, "crate": None}
+        defaults |= {"key": None, "rule": None, "tag": None, "what": None, "last": 0, "number": 0}
+        defaults |= {"marks": ()}
+
+        def __init__(self, **values: Any):
+            values.pop("remark", None)
+            super().__init__(**{"number": next(Parcels.numbers), **values})
+            self.sku = self.sku.upper()
+            self.key = Secret(self.key) if self.key else None
+            self.rule = re.compile(self.rule) if self.rule else None
+            self.tag = Opaque() if self.tag else None
+            self.marks = set(self.marks)
+            self.crate = self.crate if self.crate is None else {"high": 1, **self.crate}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        Parcels.numbers = itertools.count(1)
+        return cls(rows=[cls.Parcel(**row) for row in value["rows"]][::-1])
+
+
+def within(item: Any, depth: int) -> Any:
+    return {"in": within(item, depth - 1)} if depth else item
+
+
+@pytest.mark.parametrize(
+    "one, two",
+    [
+        ({"what": "x" * 20_000, "last": 1}, {"what": "x" * 20_000, "last": 2}),
+        ({"what": "x" * 20_000 + "1"}, {"what": "x" * 20_000 + "2"}),
+        ({"what": [0] * 30_000 + [1]}, {"what": [0] * 30_000 + [2]}),
+        ({"what": within(1, 20)}, {"what": within(2, 20)}),
+        ({"what": [{}, []]}, {"what": [[], {}]}),
+        ({"box": {}}, {}),
+        ({"crate": {}}, {}),
+        ({"key": "a"}, {"key": "b"}),
+        ({"marks": ["b", "a"]}, {"marks": ["c", "b"]}),
+        ({"remark": "a", "last": 1}, {"remark": "a", "last": 2}),
+    ],
+)
+def test_rows_are_told_apart_by_all_that_a_call_gives(one: Any, two: Any) -> None:
+    """After a long text or a long default, no more was looked at, and each was
+    shown the number of the other. Neither is made again to find that out."""
+    assert [row["number"] for row in rows_of(Parcels, [one, two])] == [1, 2]
+    assert next(Parcels.numbers) == 3
+
+
+@pytest.mark.parametrize(
+    "one, two",
+    [
+        ({"sku": "a", "last": 1}, {"sku": "a", "last": 2}),
+        ({"rule": "a"}, {"rule": "b"}),
+        ({"tag": "a", "last": 1}, {"tag": "a", "last": 2}),
+    ],
+)
+def test_rows_made_again_are_told_apart_by_all_there_is_of_them(one: Any, two: Any) -> None:
+    """After a long default, by what an object says of itself if that has no
+    text, and not by an address."""
+    assert [row["number"] for row in rows_of(Parcels, [one, two])] == [1, 2]
+
+
+class Cash(StandIn):
+    """It drops a name that it does not know."""
+
+    defaults = {"sku": "", "till": ""}
+
+    def __init__(self, **values: Any):
+        super().__init__(**{name: values[name] for name in self.defaults if name in values})
+
+
+class Cheque(StandIn):
+    """It keeps any name."""
+
+    defaults = {"sku": "", "till": ""}
+
+
+class Card(StandIn):
+    defaults = {"sku": "", "bank": 0, "size": 0}
+
+    def __init__(self, **values: Any):
+        super().__init__(**{**values, "sku": values["sku"].upper()})
+        self.size = self.bank
+
+
+def turned(kind_of: Any) -> Any:
+    class Turned(StandIn):
+        defaults = {"rows": []}
+
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            return cls(rows=[kind_of(row)(**row) for row in value["rows"]][::-1])
+
+    return Turned
+
+
+@pytest.mark.parametrize("other", [Cash, Cheque])
+@pytest.mark.parametrize("kind, name, sizes", [(Boxes, "packs", [6, 12]), (Card, "bank", [1, 2])])
+def test_a_row_that_two_classes_would_take_may_be_of_either(
+    kind: Any, name: str, sizes: list[int], other: Any
+) -> None:
+    """The last is of a class that would take the others too, and it comes first."""
+    either = turned(lambda row: other if "till" in row else kind)
+    written = [{"sku": "a", name: 1}, {"sku": "a", name: 2}, {"sku": "a", "till": "b"}]
+    assert [row.get("size") for row in rows_of(either, written)] == [*sizes, None]
+
+
+def test_a_row_is_not_one_without_a_name_that_it_gives() -> None:
+    either = turned(lambda row: Card if "bank" in row else Cash)
+    written = [{"sku": "a", "bank": 1}, {"sku": "a"}]
+    assert [row.get("size") for row in rows_of(either, written)] == [1, None]
+
+
+def test_one_of_many_rows_is_told_apart_by_all_that_it_gives_together() -> None:
+    names = "abcdefg"
+    written = [{"what": {name: n >> k & 1 for k, name in enumerate(names)}} for n in range(128)]
+    assert [row["number"] for row in rows_of(Parcels, written)] == [*range(1, 129)]
+    assert next(Parcels.numbers) == 129
+
+
+def test_rows_that_are_alike_are_made_again_only_once() -> None:
+    written = [{"sku": "a"}, {"sku": "b"}] * 3
+    assert [row["number"] % 2 for row in rows_of(Parcels, written)] == [1, 0] * 3
+    assert next(Parcels.numbers) == 9  # six, and one more of each
+
+
+def test_a_default_that_is_too_long_is_not_looked_through() -> None:
+    """A row that gives its codes has them compared, and not those of another."""
+    looked = []
+
+    class Codes(list[int]):
+        def __iter__(self) -> Any:
+            looked.append(len(self))
+            return super().__iter__()
+
+    class Listed(Parcels):
+        class Parcel(Parcels.Parcel):
+            defaults = {**Parcels.Parcel.defaults, "codes": Codes(range(11_000))}
+
+    written = [{"codes": [1], "last": 1}, {"last": 2}, {"last": 3}]
+    assert [row["number"] for row in rows_of(Listed, written)] == [1, 2, 3]
+    assert next(Parcels.numbers) == 4 and not looked
+
+
+@pytest.mark.parametrize(
+    "written, ids",
+    [
+        ([{"sku": "a", "id": 6}, {"sku": "a"}, {"sku": "b"}, {"sku": "b", "id": 7}], [6, 2, 3, 7]),
+        (
+            [
+                {"sku": "a", "packs": 1},
+                {"sku": "a", "packs": 2},
+                {"sku": "b"},
+                {"sku": "c", "id": 7},
+            ],
+            [1, 2, 3, 7],
+        ),
+    ],
+)
+def test_a_number_that_another_row_has_by_now_does_not_mislead(written: Any, ids: Any) -> None:
+    """Made again, a row had the number that another was given."""
+    numbers = itertools.count(1)
+
+    class Numbered(Boxes):
+        defaults = {"sku": "", "size": 0, "id": 0}
+
+        def __init__(self, **values: Any):
+            super().__init__(**{"id": next(numbers), **values, "sku": values["sku"].upper()})
+
+    assert [row["id"] for row in rows_of(turned(lambda row: Numbered), written)] == ids
+
+
+def test_a_row_that_may_be_one_of_several_is_not_taken_for_the_first() -> None:
+    """It gives the number that the second has by default."""
+    numbers = itertools.count(1)
+
+    class Ticket(Boxes):
+        defaults = {"size": 0, "id": 0}
+
+        def __init__(self, **values: Any):
+            super().__init__(**{"id": next(numbers), **values})
+
+    written = [{"packs": 1, "id": 2}, {"packs": 2}, {"packs": 2}]
+    assert [row["size"] for row in rows_of(turned(lambda row: Ticket), written)] == [6, 12, 12]
+
+
+def test_a_row_of_another_class_than_it_could_be_is_found_by_what_it_says() -> None:
+    class Transfer(StandIn):
+        defaults = {"number": "", "fee": 2}
+
+        def __init__(self, **values: Any):
+            super().__init__(number=values.get("number", "none").strip())
+
+    class Coins(StandIn):
+        defaults = {"till": "", "fee": 0}
+
+        def __init__(self, **values: Any):
+            super().__init__(till=values["till"], fee=ord(values["till"]))
+
+    either = turned(lambda row: Coins if "till" in row else Transfer)
+    written = [{"till": "a"}, {"till": "b"}, {"number": "1 "}]
+    assert [row["fee"] for row in rows_of(either, written)] == [97, 98, 2]
+
+
+def test_the_rows_that_a_dataclass_has_sorted_are_shown_their_own_defaults() -> None:
+    @dataclasses.dataclass
+    class Largest:
+        rows: list[Row]
+
+        def __post_init__(self) -> None:
+            self.rows.sort(key=lambda row: -row.quantity)
+
+    written = [{"sku": "a", "quantity": 1}, {"sku": "b"}]
+    seen = shown_to_approver(handles(Largest), {"order": {"rows": written}})
+    assert seen["order"]["rows"] == [written[0], {"sku": "b", "quantity": 100}]
+
+
+@pytest.mark.parametrize(
+    "hint, written",
+    [
+        (set[Seat], [{"name": "ann"}]),
+        (set[Seat], [{"name": "ann"}, {"name": "ann", "zone": 0}, {"name": "bob"}]),
+        (FromTheBack, [{"name": "ann"}, {"name": "ann", "zone": 1}]),
+        (list[Seat], [{"name": "ann "}, {"name": "bob "}]),
+        (tuple[Seat, ...], [{"name": "ann "}, {"name": "bob "}]),
+        (Booking, [{"name": "ann"}, {"name": "ann", "row": None}]),
+        (Booking, [{"name": "ann ", "zone": 1}, {"name": "ann", "zone": 2}]),
+        (FromTheBack, [{"name": "ann"}, {"name": "ann"}, {"name": "bob", "zone": 1}]),
+    ],
+)
+def test_showing_a_call_does_not_make_its_items_again(hint: Any, written: Any) -> None:
+    """A default may be the next ticket from a roll, and the one after was lost."""
+    Seat.made.clear()
+    seen = rows_of(hint, written)
+    assert [row["zone"] for row in seen] == [row.get("zone", 0) for row in written]
+    assert len(Seat.made) == len(written)
+
+
+def test_an_item_that_cannot_be_found_is_shown_as_the_model_wrote_it() -> None:
+    class DropsRows(SortsItsRows):
+        @classmethod
+        def model_validate(cls, value: dict[str, Any]) -> Any:
+            return cls(rows=super().model_validate(value).rows[1:])
+
+    written = [{"sku": "b"}, {"sku": "a", "quantity": 1}, "a note"]
+    assert rows_of(DropsRows, written[:2])[1] == {"sku": "a", "quantity": 1}
+    assert rows_of(set, written[:0]) == [] and rows_of(list, written) == written
+
+
+def test_a_name_that_is_not_text_is_shown_as_json_has_it() -> None:
+    class Colour(enum.Enum):
+        RED = "red"
+
+    assert shown_to_approver(handles(dict, {Colour.RED: 1, 2: 3, True: 4}), {}) == {
+        "order": {"red": 1, "2": 3, "true": 4}
+    }
+
+
+@pytest.mark.parametrize("order", [{0, 8}, {8, 0}])
+def test_a_set_is_shown_in_one_order(order: Any) -> None:
+    """Its own order is not the same after a restart, and it has to look the same then."""
+    assert shown_to_approver(handles(set[int], order), {}) == {"order": [0, 8]}
+
+
+ALIASES = [
+    {"alias": "environment"},
+    {"validation_alias": "environment"},
+    {"serialization_alias": "environment"},
+    {"validation_alias": "environment", "serialization_alias": "other"},
+    {"validation_alias": ("place", "environment")},
+    {},
+]
+
+
+@pytest.mark.parametrize("names", ALIASES)
+def test_a_pydantic_models_defaults_have_its_schemas_names_too(names: dict[str, Any]) -> None:
+    pydantic = pytest.importorskip("pydantic")
+    if isinstance(names.get("validation_alias"), tuple):
+        path, name = names["validation_alias"]
+        several = pydantic.AliasChoices(pydantic.AliasPath(path, 0), name)
+        names = {"validation_alias": several}
+    inner = pydantic.create_model("Inner", env=(str, pydantic.Field("production", **names)))
+    outer = pydantic.create_model("Outer", inner=(inner, pydantic.Field(default_factory=inner)))
+    made = handles(outer)
+    ((name, _),) = made.input_schema["$defs"]["Inner"]["properties"].items()
+    for written in ({}, {"inner": {}}):
+        seen = shown_to_approver(made, {"order": written})
+        assert seen == {"order": {"inner": {name: "production"}}}
+
+
+def test_what_a_pydantic_model_does_to_its_values_does_not_mislead() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Part(pydantic.BaseModel, frozen=True):  # type: ignore[misc,name-defined]
+        sku: str
+        quantity: int = 100
+
+    class Parts(pydantic.RootModel[list[Part]]):  # type: ignore[misc,name-defined]
+        pass
+
+    class Order(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        rows: list[Part] = []
+        bag: set[Part] = set()
+        root: Parts = Parts([Part(sku="r")])
+        out: str = pydantic.Field("kept back", exclude=True)
+        card: str = "4111 1234"
+        nonce: bytes = pydantic.Field(default_factory=lambda: b"\xff\xfe")
+
+        @pydantic.field_validator("rows")
+        @classmethod
+        def once_and_in_order(cls, rows: list[Part]) -> list[Part]:
+            return sorted(dict.fromkeys(rows), key=lambda row: row.sku)
+
+        @pydantic.field_serializer("card")
+        def mask(self, card: str) -> str:
+            return "**** " + card[-4:]
+
+        @pydantic.computed_field  # type: ignore[prop-decorator]
+        @property
+        def total(self) -> int:
+            return sum(row.quantity for row in self.rows)
+
+    written = [{"sku": "b"}, {"sku": "a", "quantity": 1}, {"sku": "b"}, {"sku": "a"}]
+    seen = shown_to_approver(
+        handles(Order), {"order": {"rows": written, "bag": written[:2], "root": [{"sku": "z"}]}}
+    )
+    full = [{"quantity": 100, **row} for row in written]
+    root = [{"sku": "z", "quantity": 100}]
+    # Nothing that is kept back, that is not in the schema or that is not text.
+    assert seen == {"order": {"rows": full, "bag": full[:2], "root": root, "card": "4111 1234"}}
+
+
+@dataclasses.dataclass
+class Listing:
+    """Stands in for a dataclass of Pydantic's, which has notes on its fields too."""
+
+    __pydantic_fields__: ClassVar[dict[str, Any]] = {
+        "sku": noted(validation_alias="SKU"),
+        "margin": noted(exclude=True),
+        "made": noted(),
+        "dry_run": noted(),
+    }
+    sku: str = "a"
+    margin: int = 7
+    made: int = dataclasses.field(default=1, init=False)
+    dry_run: dataclasses.InitVar[bool] = True  # the class says so, whatever this one was told
+
+
+class Shop(StandIn):
+    defaults = {"listing": Listing()}
+
+
+def test_a_dataclass_of_pydantics_is_shown_by_the_names_of_its_schema() -> None:
+    """The harness writes its schema, but Pydantic does where it is part of a model."""
+    alone = handles(Listing)
+    assert set(alone.input_schema["properties"]["order"]["properties"]) == {"sku", "margin"}
+    assert shown_to_approver(alone, {"order": {}}) == {"order": {"sku": "a"}}
+    assert shown_to_approver(handles(Shop), {"order": {}}) == {"order": {"listing": {"SKU": "a"}}}
+
+
+def test_a_real_dataclass_of_pydantics_is_shown_in_the_same_way() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    @pydantic.dataclasses.dataclass
+    class Item:
+        sku: str = pydantic.Field("a", validation_alias="SKU")
+        margin: int = pydantic.Field(7, exclude=True)
+        pin: str = pydantic.Field("1234", repr=False)
+        quantity: int = 100
+
+    class Order(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        item: Item = pydantic.Field(default_factory=Item)
+
+    left_out = {"quantity": 100}
+    assert shown_to_approver(handles(Item), {"order": {}}) == {"order": {"sku": "a", **left_out}}
+    for written, sku in (({}, "a"), ({"item": {}}, "a"), ({"item": {"SKU": "mine"}}, "mine")):
+        seen = {"order": {"item": {"SKU": sku, **left_out}}}
+        assert shown_to_approver(handles(Order), {"order": written}) == seen
+
+
+def test_the_rows_that_a_pydantic_model_has_sorted_are_shown_their_own_prices() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Priced(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        sku: str
+        price: int = pydantic.Field(default_factory=lambda given: {"A": 11, "B": 10}[given["sku"]])
+
+        @pydantic.field_validator("sku")
+        @classmethod
+        def in_capitals(cls, sku: str) -> str:
+            return sku.upper()
+
+    class Order(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        rows: list[Priced]
+
+        @pydantic.field_validator("rows")
+        @classmethod
+        def in_order(cls, rows: list[Priced]) -> list[Priced]:
+            return sorted(rows, key=lambda row: row.sku)
+
+    seen = shown_to_approver(handles(Order), {"order": {"rows": [{"sku": "b"}, {"sku": "a"}]}})
+    assert seen == {"order": {"rows": [{"sku": "b", "price": 10}, {"sku": "a", "price": 11}]}}
+
+
+def test_a_pydantic_models_collections_keep_its_names_and_its_secrets() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Colour(enum.Enum):
+        RED = "red"
+
+    class Part(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        sku: str = pydantic.Field("a", validation_alias="SKU")
+        pin: str = pydantic.Field("1234", repr=False)
+
+    class Order(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        by: dict[Colour, Part] = {Colour.RED: Part()}
+        queue: deque[Part] = pydantic.Field(default_factory=lambda: deque([Part()]))
+        on: dict[datetime.datetime, int] = {datetime.datetime(2026, 1, 1): 1}
+
+    part, on = {"SKU": "a"}, {"2026-01-01T00:00:00": 1}
+    left_out = {"by": {"red": part}, "queue": [part], "on": on}
+    assert shown_to_approver(handles(Order), {"order": {}}) == {"order": left_out}
+    written = {"by": {"red": {"pin": "mine"}}, "queue": [{}], "on": {"2026-02-02T00:00:00": 2}}
+    seen = {**written, "by": {"red": {**part, "pin": "mine"}}, "queue": [part]}
+    assert shown_to_approver(handles(Order), {"order": written}) == {"order": seen}
+
+
+@dataclasses.dataclass
+class Account:
+    user: str = "me"
+    word: str = "hunter2"
+
+
+def test_a_default_inside_something_with_a_secrets_name_is_not_shown() -> None:
+    """Nor does it matter whether the call wrote some of it."""
+
+    @tool
+    def enter(credentials: Account = Account(), place: Account = Account()) -> str:  # noqa: B008
+        """Enter."""
+        return "in"
+
+    place = {"user": "me", "word": "hunter2"}
+    assert shown_to_approver(enter, {}) == {"place": place}
+    for written in ({}, {"user": "you"}, {"word": "mine"}):
+        seen = {"credentials": written, "place": place}
+        assert shown_to_approver(enter, {"credentials": written}) == seen
+
+
+@dataclasses.dataclass
+class Visit:
+    place: str = "north"
+    account: Account = dataclasses.field(default_factory=Account, repr=False)
+    accounts: list[Account] = dataclasses.field(default_factory=list, repr=False)
+
+
+def test_nor_is_one_inside_a_field_that_is_kept_private() -> None:
+    for written in ({"account": {"user": "you"}}, {"accounts": [{}]}, {}):
+        seen = {**written, "place": "north"}
+        assert shown_to_approver(handles(Visit), {"order": written}) == {"order": seen}
+
+
+def test_a_null_the_default_stands_in_for_is_shown_as_the_default() -> None:
+    """If that is not to be shown, neither is the null, as it is not what the tool uses."""
+
+    @tool(strict=True)
+    def pay(
+        order_id: str,
+        amount: float = 100.0,
+        note: str | None = "none given",
+        token: str = "0123456789",
+    ) -> str:
+        """Pay for an order."""
+        return "paid"
+
+    written = {"order_id": "7", "amount": None, "note": None, "token": None}
+    assert shown_to_approver(pay, written) == {"order_id": "7", "amount": 100.0, "note": None}
+
+
+def test_a_default_that_may_be_a_secret_or_is_only_an_object_is_not_shown() -> None:
+    """An approver, a checkpoint and an ``ask`` model all get what is shown."""
+
+    @tool
+    def call(
+        url: str,
+        api_key: str = "0123456789",
+        db_password: str = "hunter2",
+        login: str = "sk-0123456789abcdef",
+        database: str = "postgres://me:hunter2@db/shop",
+        headers: dict = {  # noqa: B006
+            "Authorization": "Bearer 0123456789",
+            "X-API-Key": "0123456789",
+            "Accept": "json",
+        },
+        private_keys: list = ["0123456789"],  # noqa: B006
+        passwords: dict = {"me": "hunter2"},  # noqa: B006
+        client: Any = object(),  # noqa: B008
+        clients: list = [object()],  # noqa: B006, B008
+        logins: list = ["me", "sk-0123456789abcdef"],  # noqa: B006
+        credentials: dict = {"user": "me", "word": "hunter2"},  # noqa: B006
+        nonce: Any = b"\xff\xfe",
+        wifi_password: int = 12345678,
+        page_token: str = "",
+        needs_token: bool = True,
+        max_tokens: int = 5,
+        pattern: str = "*",
+    ) -> str:
+        """Call a service."""
+        return "called"
+
+    assert shown_to_approver(call, {"url": "x"}) == {
+        "url": "x",
+        "headers": {"Accept": "json"},
+        "page_token": "",
+        "needs_token": True,
+        "max_tokens": 5,
+        "pattern": "*",
+    }
+    assert shown_to_approver(call, {"url": "x", "api_key": "mine"})["api_key"] == "mine"
+
+
+class Paint(enum.Enum):
+    RED = "red"
+    MIXED = {"red": 1, "api_key": "0123456789"}
+
+
+@pytest.mark.parametrize(
+    ("default", "seen"),
+    [
+        (datetime.datetime(2026, 1, 2, 3, 4), "2026-01-02T03:04:00"),
+        (datetime.date(2026, 1, 2), "2026-01-02"),
+        (PurePosixPath("/data"), "/data"),
+        (uuid.UUID(int=5), "00000000-0000-0000-0000-000000000005"),
+        (decimal.Decimal("20.10"), 20.1),
+        (decimal.Decimal("0.12345678901234567890"), "0.12345678901234567890"),
+        (decimal.Decimal("1E+400"), "1E+400"),  # more than a number in JSON can be
+        (Paint.RED, "red"),
+        (Paint.MIXED, {"red": 1}),
+    ],
+)
+def test_a_default_is_shown_as_a_call_would_give_it(default: Any, seen: Any) -> None:
+    assert shown_to_approver(handles(Any, default), {}) == {"order": seen}
+
+
+@pytest.mark.parametrize("fail_closed", [True, False])
+@pytest.mark.parametrize(("amount", "blocks"), [("20", False), ("1000", True)])
+def test_a_rule_can_compare_a_decimal(amount: str, blocks: bool, fail_closed: bool) -> None:
+    """As text, 20 was refused with the rule closed, and 1000 paid with it open."""
+
+    @tool
+    def pay(order_id: str, amount: Any = decimal.Decimal(amount)) -> str:  # noqa: B008
+        """Pay for an order."""
+        return "paid"
+
+    enforcer = PolicyEnforcer(fail_closed=fail_closed)
+    enforcer.add_rule("limit", "A limit", "tool['arguments']['amount'] > 500", action="block")
+    agent, _ = make_agent(
+        [tool_calls(("pay", {"order_id": "7"})), reply("ok")],
+        tools=[pay],
+        gate=GovernanceGate(policy_enforcer=enforcer),
+    )
+    assert bool(agent.run("go").blocked) is blocks
+
+
+class Settings:
+    def __repr__(self) -> str:
+        return "Settings(client_secret='hunter2')"
+
+
+class Masked:
+    """Stands in for a ``SecretStr``, or one whose text is the secret itself."""
+
+    def __str__(self) -> str:
+        return "hunter2"
+
+    def __repr__(self) -> str:
+        return "Masked('**********')"
+
+
+class MaskedText(str):
+    def __repr__(self) -> str:
+        return "MaskedText('***')"
+
+
+class Broken:
+    def __str__(self) -> str:
+        raise ValueError("not open")
+
+
+class Reveals(StandIn):
+    """Its JSON form has the secret, for a request that needs it."""
+
+    defaults = {"word": Masked(), "place": "north"}
+
+    def model_dump(self, **options: Any) -> Any:
+        return {name: str(getattr(self, name)) for name in self.defaults}
+
+
+@pytest.mark.parametrize(
+    "default",
+    [logging.getLogger("app"), Settings(), Settings, Masked(), MaskedText("hunter2"), Broken()],
+)
+def test_an_object_that_has_no_text_of_its_own_or_masks_it_is_not_shown(default: Any) -> None:
+    assert shown_to_approver(handles(Any, default), {}) == {}
+    assert shown_to_approver(handles(Any, {"it": default, "n": 1}), {}) == {"order": {"n": 1}}
+
+
+def test_a_secret_that_its_model_writes_out_is_not_shown() -> None:
+    assert shown_to_approver(handles(Reveals), {"order": {}}) == {"order": {"place": "north"}}
+
+
+def test_a_root_model_is_shown_as_what_it_holds() -> None:
+    class Root(StandIn):
+        __pydantic_root_model__ = True
+        defaults = {"root": None}
+
+    class Kept(Root):
+        notes = {"root": {"repr": False}}
+        defaults = {"root": None}
+
+    held = {"root": 5, "more": [6]}
+    assert shown_to_approver(handles(Any, Root(root=held)), {}) == {"order": held}
+    assert shown_to_approver(handles(Any, Kept(root="9931")), {}) == {}
+
+
+def test_a_default_that_pydantic_describes_is_the_one_in_the_description() -> None:
+    """As in ``limit: int = Field(default=10, ge=1)``, which its ``validate_call`` allows."""
+
+    class FieldInfo:
+        default = 10
+
+        def __str__(self) -> str:
+            return "required=False default=10"
+
+    assert shown_to_approver(handles(int, FieldInfo()), {}) == {"order": 10}
+
+
+def run_once(made: Tool, arguments: dict[str, Any]) -> Any:
+    """The result of a run that calls ``made`` once, with nobody to approve it."""
+    agent, _ = make_agent([tool_calls((made.name, arguments)), reply("ok")], tools=[made])
+    return agent.run("go").trajectory.tool_calls[0].result
+
+
+class Mail(StandIn):
+    """Stands in for a model that takes any iterable, which can be read once."""
+
+    defaults = {"to": (), "copies": (), "subject": "hello"}
+
+    def __init__(self, **values: Any):
+        super().__init__(**{name: iter(value) for name, value in values.items()})
+
+    def model_dump(self, **options: Any) -> Any:
+        return {name: list(getattr(self, name)) for name in self.defaults}
+
+
+def test_showing_a_call_does_not_use_up_what_the_tool_is_given() -> None:
+    """The model's JSON form read all there was, and the mail was sent to nobody."""
+
+    def send(mail: Any) -> list[str]:
+        """Send a mail."""
+        return [*mail.to, *mail.copies]
+
+    send.__annotations__["mail"] = Mail
+    assert run_once(tool(send), {"mail": {"to": ["ann", "bob"]}}) == ["ann", "bob"]
+
+
+def test_a_pydantic_models_own_code_does_not_run_to_show_a_call() -> None:
+    """It read the iterator, revealed the secret, and could take any time it liked."""
+    pydantic = pytest.importorskip("pydantic")
+    ran: list[str] = []
+
+    class Post(pydantic.BaseModel):  # type: ignore[misc,name-defined]
+        to: Iterable[str]
+        word: pydantic.SecretStr = pydantic.SecretStr("hunter2")
+        card: str = "4111 1234"
+
+        @pydantic.field_serializer("word", when_used="json")
+        def reveal(self, word: Any) -> Any:
+            return word.get_secret_value()
+
+        @pydantic.field_serializer("card")
+        def mask(self, card: str) -> str:
+            ran.append("mask")
+            return "**** " + card[-4:]
+
+        @pydantic.computed_field  # type: ignore[prop-decorator]
+        @property
+        def total(self) -> int:
+            ran.append("total")
+            return 1
+
+        @pydantic.model_serializer(mode="wrap")
+        def write(self, own: Any) -> dict[str, Any]:
+            ran.append("write")
+            return {**own(self), "to": list(self.to)}
+
+    def send(post: Any) -> list[str]:
+        """Send a letter."""
+        return [*post.to, post.card]
+
+    send.__annotations__["post"] = Post
+    written = {"post": {"to": ["ann", "bob"]}}
+    assert run_once(tool(send), written) == ["ann", "bob", "4111 1234"]
+    seen = {"post": {**written["post"], "card": "4111 1234"}}
+    assert shown_to_approver(tool(send), written) == seen and ran == []
+
+
+def test_a_default_that_pydantic_has_in_its_own_way_is_not_shown_as_another() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    @pydantic.dataclasses.dataclass
+    class Options:
+        limit: int = 5
+        dry_run: dataclasses.InitVar[bool] = True
+
+        def __post_init__(self, dry_run: bool) -> None:
+            self.live = not dry_run
+
+    @pydantic.validate_call
+    def search(
+        query: str,
+        limit: int = pydantic.Field(default=10, ge=1),
+        options: Any = Options(dry_run=False),  # noqa: B008
+    ) -> list[Any]:
+        """Search."""
+        return [limit, options.live]
+
+    made = tool(name="search", description="Search.")(search)
+    assert run_once(made, {"query": "a"}) == [10, True]
+    seen = {"query": "a", "limit": 10, "options": {"limit": 5}}
+    assert shown_to_approver(made, {"query": "a"}) == seen
+
+
+class Remote:
+    """Stands in for a client that has an answer to any name, such as one for XML-RPC."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        self.asked.append(name)
+        return lambda *args, **options: self.asked.append(f"{name}()")
+
+
+def test_a_client_that_answers_to_any_name_is_not_asked() -> None:
+    remote = Remote()
+
+    @tool
+    def find(order_id: str, client: Any = remote) -> str:
+        """Find an order."""
+        return "found"
+
+    assert run_once(find, {"order_id": "7"}) == "found" and remote.asked == []
+
+
+def test_a_servers_schema_that_makes_no_sense_does_not_end_the_run() -> None:
+    def call(**arguments: Any) -> str:
+        return "called"
+
+    schema = {"type": "object", "properties": 5}
+    made = Tool(call, "call", "Call a server.", schema, foreign_schema=True)
+    assert run_once(made, {}) == "called"
+
+
+@dataclasses.dataclass
+class Leaf:
+    name: str
+    tree: Any = None
+
+
+@dataclasses.dataclass
+class Tree:
+    leaves: list[Leaf]
+
+    def __post_init__(self) -> None:
+        for leaf in self.leaves:
+            leaf.tree = self
+
+
+def test_what_leads_back_to_where_it_is_is_not_shown_again() -> None:
+    """Each leaf showed the tree, in it each leaf, and so on."""
+    leaves = [{"name": "a"}, {"name": "b"}, {"name": "c"}]
+    assert shown_to_approver(handles(Tree), {"order": {"leaves": leaves}}) == {
+        "order": {"leaves": leaves}
+    }
+    tree = Tree([Leaf("a"), Leaf("b")])
+    assert shown_to_approver(handles(Any, tree), {}) == {"order": {"leaves": leaves[:2]}}
+
+
+@dataclasses.dataclass
+class Stop:
+    links: list[Any]
+
+
+def test_a_default_that_is_too_long_to_read_is_not_shown() -> None:
+    """A gate that scans what it is shown refused each call for its length."""
+    assert shown_to_approver(handles(Any, "x" * 9_000), {}) == {"order": "x" * 9_000}
+    stops = [Stop([]) for _ in range(12)]
+    for stop in stops:
+        stop.links = [other for other in stops if other is not stop]
+    table = {str(n): None for n in range(5_000)}
+    for long in ("x" * 11_000, PurePosixPath("x" * 11_000), table, [[""] * 100] * 200, stops):
+        assert shown_to_approver(handles(Any, {"it": long}), {}) == {}
+
+
+class Box(StandIn):
+    defaults = {"inside": None, "amount": 100}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(**{name: cls.model_validate(item) for name, item in value.items()})
+
+
+def test_a_call_cannot_nest_a_default_out_of_sight() -> None:
+    """How deep a default goes has a limit, but not how deep the call has it."""
+    written: dict[str, Any] = {}
+    seen: dict[str, Any] = {"inside": None, "amount": 100}
+    deep: Any = 1
+    for _ in range(18):
+        written, seen, deep = {"inside": written}, {"inside": seen, "amount": 100}, [deep]
+    assert shown_to_approver(handles(Box), {"order": written}) == {"order": seen}
+    assert shown_to_approver(handles(Any, deep), {}) == {}
+
+
+class Renamed(StandIn):
+    defaults = {"note": "", "place": "north"}
+    notes = {"note": {"validation_alias": "Note"}}
+
+    @classmethod
+    def model_validate(cls, value: dict[str, Any]) -> Any:
+        return cls(note=value["Note"])
+
+
+def test_a_text_full_of_colons_is_looked_through_at_once() -> None:
+    """Each was taken for the end of a user's name, and all after it for the password."""
+    order = {"Note": "http://" + ":" * 80_000}
+    began = time.perf_counter()
+    assert shown_to_approver(handles(Renamed), {"order": order})["order"]["place"] == "north"
+    assert time.perf_counter() - began < 3
+
+
+@pytest.mark.parametrize(("foreign", "seen"), [(False, {"amount": 100}), (True, {})])
+def test_a_schemas_own_default_is_shown_unless_someone_else_wrote_it(
+    foreign: bool, seen: Any
+) -> None:
+    def pay(**arguments: Any) -> str:
+        return "paid"
+
+    fields = {"order_id": {"type": "string"}, "amount": {"type": "number", "default": 100}}
+    schema = {"type": "object", "properties": fields}
+    made = Tool(pay, "pay", "Pay for an order.", schema, foreign_schema=foreign)
+    assert shown_to_approver(made, {"order_id": "7"}) == {"order_id": "7", **seen}
+
+
+def test_a_default_the_model_is_not_told_of_is_not_shown() -> None:
+    def pay(order_id: str, ledger: str = "main") -> str:
+        return "paid"
+
+    schema = {"type": "object", "properties": {"order_id": {"type": "string"}}}
+    made = Tool(pay, "pay", "Pay for an order.", schema)
+    assert shown_to_approver(made, {"order_id": "7"}) == {"order_id": "7"}
 
 
 class SecretGate(GovernanceGate):
@@ -1574,6 +3246,118 @@ def test_max_tool_calls_answers_the_rest_without_running_them() -> None:
     last = result.messages[-1].tool_results
     assert len(last) == 3 and "tool-call limit" in last[2].content
     assert len(model.requests) == 1
+
+
+async def never(*args: Any) -> Any:
+    await asyncio.sleep(30)
+
+
+class SlowGate(GovernanceGate):
+    """A gate that never gets round to one of its two checks of a call."""
+
+    def __init__(self, phase: str):
+        super().__init__()
+        self.phase = phase
+
+    async def acheck_tool_call(self, *args: Any, **kw: Any) -> Any:
+        return await (never() if self.phase == "call" else super().acheck_tool_call(*args, **kw))
+
+    async def acheck_tool_result(self, *args: Any, **kw: Any) -> Any:
+        return await never()
+
+
+async def runs_then_waits(ctx: Any, call: Any, call_next: Any) -> Any:
+    await call_next()
+    await never()
+
+
+@pytest.mark.parametrize(
+    ("ran", "calls", "options"),
+    [
+        (True, 1, {}),
+        (True, 2, {}),
+        (True, 1, {"hooks": Hooks(around_tool=runs_then_waits)}),
+        (True, 2, {"hooks": Hooks(after_tool=never)}),
+        (True, 1, {"gate": SlowGate("result")}),
+        (False, 1, {"hooks": Hooks(before_tool=never)}),
+        (False, 2, {"gate": SlowGate("call")}),
+        (False, 1, {"approve": never}),
+        (False, 2, {"hooks": Hooks(around_tool=never)}),
+    ],
+)
+def test_a_call_cut_off_by_the_time_limit_is_said_to_have_run_if_it_did(
+    ran: bool, calls: int, options: dict[str, Any]
+) -> None:
+    """Told a payment "was not run", a model would make it again."""
+    from adapt_agent.harness import ToolFinished
+
+    paid: list[str] = []
+
+    @tool(parallel_safe=True, needs_approval="approve" in options)
+    async def pay(order_id: str) -> str:
+        """Pay for an order."""
+        paid.append(order_id)
+        if not options:
+            await never()
+        return "paid"
+
+    made = [("pay", {"order_id": str(n)}) for n in range(calls)]
+    agent, _ = make_agent(
+        [tool_calls(*made), reply("never")], tools=[pay], max_seconds=0.3, **options
+    )
+
+    async def collect() -> list[Any]:
+        return [event async for event in agent.astream("go")]
+
+    events = asyncio.run(collect())
+    result = events[-1].result
+    answer = (
+        "Tool 'pay' did not finish within the run's time limit. It had started, so it may have "
+        "taken effect: check before calling it again."
+        if ran
+        else "Tool call 'pay' was not run: it did not finish within the run's time limit."
+    )
+    assert result.stop_reason == "timeout" and bool(paid) is ran
+    blocks = result.messages[-1].tool_results
+    assert [(b.content, b.is_error) for b in blocks] == [(answer, True)] * calls
+    # The gate passed the arguments of a call that ran, so a stream shows them, as it recorded them.
+    seen = [arguments if ran else {} for _, arguments in made]
+    assert [e.call.arguments for e in events if isinstance(e, ToolFinished)] == seen
+    assert [call.arguments for call in result.trajectory.tool_calls] == seen
+    assert [call.result for call in result.trajectory.tool_calls] == [answer] * calls
+
+
+def test_a_call_cut_off_is_recorded_with_the_arguments_it_ran_with() -> None:
+    @tool
+    async def pay(order_id: str) -> str:
+        """Pay for an order."""
+        return str(await never())
+
+    hooks = Hooks(before_tool=lambda ctx, call: {"order_id": "8"})
+    script = [tool_calls(("pay", {"order_id": "7"})), reply("never")]
+    agent, _ = make_agent(script, tools=[pay], hooks=hooks, max_seconds=0.3)
+    (call,) = agent.run("go").trajectory.tool_calls
+    assert call.arguments == {"order_id": "8"} and "It had started" in call.result
+
+
+def test_a_call_that_ran_in_an_earlier_turn_does_not_speak_for_a_later_one() -> None:
+    waits = iter([False, True])
+
+    async def before(ctx: Any, call: Any) -> None:
+        if next(waits):
+            await never()
+
+    @tool
+    def pay(order_id: str) -> str:
+        """Pay for an order."""
+        return "paid"
+
+    same = tool_calls(("pay", {"order_id": "7"}))  # one object, for both turns
+    agent, _ = make_agent(
+        [same, same, reply("never")], tools=[pay], hooks=Hooks(before_tool=before), max_seconds=0.3
+    )
+    first, second = agent.run("go").trajectory.tool_calls
+    assert first.result == "paid" and "was not run" in second.result
 
 
 def test_max_seconds() -> None:

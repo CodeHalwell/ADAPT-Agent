@@ -189,6 +189,9 @@ class Waiting:
         place: Its place among the paused turn's tool calls.
         slot: Its place in the run's trajectory, held for it.
         below: For a nested call, the sub-agent's paused run.
+        shown: Its arguments as a person is shown them, as JSON data: with
+            the defaults of those the call leaves out. ``None`` for a nested
+            call, and in a checkpoint from a release that showed no defaults.
     """
 
     call: ToolUseBlock
@@ -197,6 +200,12 @@ class Waiting:
     place: int = -1
     slot: int = -1
     below: Checkpoint | None = None
+    shown: Mapping[str, Any] | None = None
+
+    @property
+    def arguments(self) -> Mapping[str, Any]:
+        """The arguments the person was shown."""
+        return self.call.arguments if self.shown is None else self.shown
 
     def pending(self) -> PendingCall:
         """The call as :attr:`RunResult.pending <adapt_agent.harness.result.RunResult.pending>`
@@ -206,7 +215,7 @@ class Waiting:
         return PendingCall(
             id=self.call.id,
             name=self.call.name,
-            arguments=copy.deepcopy(dict(self.call.arguments)),
+            arguments=copy.deepcopy(dict(self.arguments)),
             kind=self.kind,
             reason=decision.reason if approval and decision is not None else None,
             threats=tuple(decision.threats) if approval and decision is not None else (),
@@ -279,6 +288,8 @@ class State:
     #: What the run's decision models settled so far, its route included, and what it was asked.
     routing: list[RoutingDecision] = dataclasses.field(default_factory=list)
     request: str = ""
+    #: The arguments the gate saw of each call, by its place in ``calls`` (see call_to_dict).
+    shown: dict[int, Mapping[str, Any]] = dataclasses.field(default_factory=dict)
 
 
 def to_record(state: State) -> dict[str, Any]:
@@ -304,7 +315,9 @@ def to_record(state: State) -> dict[str, Any]:
         "kept": state.kept,
         "trajectory": {
             "steps": state.turns,
-            "tool_calls": [call_to_dict(call) for call in state.calls],
+            "tool_calls": [
+                call_to_dict(call, state.shown.get(place)) for place, call in enumerate(state.calls)
+            ],
             "unran": sorted(state.unran),
         },
         "decisions": [verdict_to_dict(verdict) for verdict in state.decisions],
@@ -369,6 +382,8 @@ def waiting_to_dict(each: Waiting) -> dict[str, Any]:
         "place": each.place,
         "slot": each.slot,
     }
+    if each.shown is not None:
+        item["shown"] = each.shown
     if each.decision is not None:
         item["decision"] = decision_to_dict(each.decision)
     if each.below is not None:
@@ -437,7 +452,8 @@ def read(record: Mapping[str, Any], *, depth: int = 0) -> State:
 def read_state(record: Mapping[str, Any], depth: int) -> State:
     messages = read_messages(record["messages"], record.get("hidden", []))
     trajectory = mapping(record["trajectory"], "trajectory")
-    calls = [call_from_dict(item) for item in checked_list(trajectory["tool_calls"], "tool calls")]
+    made = checked_list(trajectory["tool_calls"], "tool calls")
+    calls = [call_from_dict(item) for item in made]
     unran = set(checked_list(trajectory["unran"], "unran"))
     if not all(type(k) is int and 0 <= k < len(calls) for k in unran):
         raise ValueError("the checkpoint's unran calls name no call in its trajectory")
@@ -490,6 +506,11 @@ def read_state(record: Mapping[str, Any], depth: int) -> State:
         retrieval=retrieval_from_list(record.get("retrieval", [])),
         routing=read_routing(record.get("routing", [])),
         request=text(record.get("request", ""), "request"),
+        shown={
+            place: mapping(item["shown"], "tool call's shown arguments")
+            for place, item in enumerate(made)
+            if "shown" in item
+        },
     )
     if state.kept > len(messages):
         raise ValueError("the checkpoint keeps more example turns than it has messages")
@@ -580,7 +601,10 @@ def waiting_from_dict(
         return Waiting(ran, kind, None, place, slot, below(item, depth))
     if "below" in item:
         raise ValueError("only a sub-agent's call holds a paused run")
-    return Waiting(ran, kind, decision_from_dict(item["decision"]), place, slot)
+    shown = item.get("shown")
+    if shown is not None and not isinstance(shown, Mapping):
+        raise ValueError("a waiting call's arguments must be a mapping")
+    return Waiting(ran, kind, decision_from_dict(item["decision"]), place, slot, shown=shown)
 
 
 def check_waiting(waiting: Sequence[Waiting], answers: Sequence[ToolResultBlock | None]) -> None:
@@ -1038,13 +1062,18 @@ def offered_from_dict(data: Any) -> Offered:
     )
 
 
-def call_to_dict(call: ToolCall) -> dict[str, Any]:
+def call_to_dict(call: ToolCall, shown: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """``call`` as a checkpoint record holds it, with the arguments the gate saw
+    (``shown``) where they are not just its own. A checkpoint from 0.13.1 or
+    before has none: its rules did not see the defaults either."""
     data = {
         "name": call.name,
         "arguments": to_jsonable(call.arguments),
         "result": to_jsonable(call.result),
         "id": call.id,
     }
+    if shown is not None and shown != call.arguments:
+        data["shown"] = to_jsonable(shown)
     return data if call.type is None else {**data, "type": call.type}
 
 

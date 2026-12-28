@@ -219,6 +219,34 @@ allows everything. Pass a gate with a `defense`, a `firewall`, a
 start. See the [security model](security.md) and
 [policy enforcement](policy.md).
 
+**The gate sees the defaults too.** An argument the model left out is given its
+default before the gate looks, and a person is asked about the same arguments,
+so a rule on `tool['arguments']['amount']` is checked against what the tool will
+use. This covers the fields of a dataclass or a Pydantic model, by the names the
+tool's schema gives them, and the earlier calls in `state`. What the model did
+write is shown as it wrote it. The history, the trajectory and a stream keep the
+call as the model made it. For a tool on someone else's server, an MCP server's
+say, the gate sees what is sent.
+
+A default is shown as the tool will get it, and a `Decimal` as a number, so that
+a rule can compare it. A Pydantic model's own serialisers do not run, so one that
+masks a value does not hide it here; use a `SecretStr` or `repr=False` for that.
+Rows in a set, or in a list that a class may have sorted, are found by what the
+model wrote. Where that does not tell them apart, they are built a second time to
+compare them, which runs a `default_factory` again. Any that this cannot tell apart
+either are taken in the order the model wrote them.
+
+Some defaults are not shown:
+
+- one that looks like a secret, by its name (`api_key`, `token`, `password`) or
+  its form. No such list is complete, so take a key from the run's
+  [dependencies](#dependencies-and-the-run-context) and not from a default;
+- a field declared with `repr=False`, or in Pydantic with `exclude=True`;
+- a field that its class works out (`init=False`), such as a total;
+- an object with no text of its own, such as a client or a logger, or one that
+  masks it, as a `SecretStr` does;
+- one of more than about 10,000 characters.
+
 **Policy rules see the run.** `check_tool_call` receives the run state as
 `state`: `agent_id`, `turn`, `messages`, `tool_calls` and `tool_call_count`,
 what untrusted content the run has read: `tainted`, `taint_level` and
@@ -254,7 +282,7 @@ policy rule with `action="require_approval"`), or to a tool made with
 `needs_approval=True`, goes to `approve`:
 
 - a function `(decision, call) -> bool`, sync or async, which can look at
-  `call.name` and `call.arguments`;
+  `call.name` and `call.arguments` (the defaults of any left out included);
 - `True`, to approve every such call;
 - `None` or `False` (the default), to refuse them;
 - `DEFER`, to pause the run until a person decides (see
@@ -399,7 +427,8 @@ cannot get anything past the gate.
 the call a hook is given are its own copies, so changing one in place changes
 nothing: return a replacement instead. What a hook returns is copied too, so
 an object it keeps cannot change the run later. (`after_tool`'s value is the
-tool's own.) An approver is given a copy of the call for the same reason.
+tool's own.) An approver is given a copy of the call for the same reason. A
+`before_tool` hook sees the call before any defaults are filled in.
 
 The transcript keeps the call the model actually made even when `before_tool`
 changed its arguments, so the history stays append-only; the trajectory
@@ -800,7 +829,7 @@ few-shot text, so the part that stays the same from run to run comes first.
 | `refusal` | The model declined. Any tool calls in that turn are not run. |
 | `max_turns` | `max_turns` model calls were made (default 10). |
 | `max_tool_calls` | `max_tool_calls` tool calls were handled (refused and invalid ones count); the rest of that turn's calls were answered without running. |
-| `timeout` | `max_seconds` passed. A tool still running is answered as timed out. |
+| `timeout` | `max_seconds` passed. A tool still running is answered as one that did not finish (see below). |
 | `budget` | The run spent its [budget](#budgets). The tool calls in the reply that spent it were answered without running. |
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
 | `awaiting_approval` | The run is waiting for a person: a decision on a call (`approve=DEFER`) or a deferred tool's result. `pending` lists the calls; `agent.resume`, a session's `resume` or a composition's `resume` carries the run on (see [pausing and resuming](#pausing-and-resuming) and [pausing a composition](#pausing-a-composition)). |
@@ -812,6 +841,11 @@ few-shot text, so the part that stays the same from run to run comes first.
 A turn cut off by the token limit or the context window raises
 `TruncatedResponseError`, and its tool calls are not run: they may be
 incomplete.
+
+A tool that `max_seconds` cuts off may have done its work, and a plain function
+runs on to its end. So its call is answered as one that did not finish and may have
+taken effect, which tells the model to check before it makes the call again. A call
+whose tool had not started is answered as not run.
 
 ### Budgets
 
@@ -1714,6 +1748,12 @@ What resuming does:
   blocked, and the person's decision stands in for the approver only where the
   gate still asks (its verdict has `approved=True`). A denied call is answered
   as not approved, as a refused call is (`approved=False`).
+- An approved call runs with the arguments the person was shown. A default that
+  is made afresh for each call, such as an id, or that your code has changed in
+  the meantime, is the one they saw. The call is not run, and the model is told
+  why, if the tool cannot be given that value, if something they were not shown
+  would be lost with it (a field with `repr=False`, say), or if the tool has
+  gained an argument. To find out, a `default_factory` may run more than once.
 - It is the same run: the run id, turns, tool calls, spend, taint and state
   (`RunContext.state`, which policy rules read as `session_state`) carry on,
   and the result covers all of it. `max_turns`, `max_tool_calls` and the

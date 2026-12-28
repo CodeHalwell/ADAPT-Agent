@@ -549,7 +549,7 @@ adapt evaluate "myapp.agents:build()" --data evals/golden.jsonl \
     --metric checks --extract-output --concurrency 8 \
     --fail-under 0.9 --fail-under tool_sequence=1.0 \
     --fail-on-error --fail-on-incomplete \
-    --baseline evals/baseline.json --fail-on-regression \
+    --baseline evals/baseline.json --fail-on-regression --regression-alpha 0.05 \
     --output eval-results.json --junit eval-junit.xml
 ```
 
@@ -558,7 +558,8 @@ adapt evaluate "myapp.agents:build()" --data evals/golden.jsonl \
 | `--fail-under [METRIC=]SCORE` | exit 3 when a metric's aggregate is below it; a bare number gates every metric; repeatable; an unknown metric is an error |
 | `--fail-on-error` | exit 4 if any row errored (agent raised, or a metric failed) |
 | `--fail-on-incomplete` | exit 5 if rows were dropped as transient (the score covers part of the data) |
-| `--baseline FILE` + `--fail-on-regression` | exit 6 when a metric or a row dropped by more than `--regression-tolerance` (default 0); `--row-regression-tolerance` sets it apart for a single row |
+| `--baseline FILE` + `--fail-on-regression` | exit 6 when a metric or a row dropped by more than `--regression-tolerance` (default 0); `--row-regression-tolerance` sets it apart for a single row. Fires on nearly every unchanged agent whose answers vary: for those add the next flag |
+| `--regression-alpha 0.05` | exit 6 only when a metric dropped by more than chance explains (paired test over the rows, corrected for the number of metrics); single rows are listed, not judged. Needs at least five rows, and about a hundred to catch a drop of 10 to 20 points |
 | `--baseline FILE` + `--fail-on-missing` | exit 6 when rows of the baseline are absent from this run |
 | `--output FILE` / `--junit FILE` | full per-row JSON (the baseline format) / JUnit XML |
 | `--concurrency N` | N rows at once |
@@ -587,9 +588,10 @@ from adapt_agent.evaluation import compare_runs, load_results, to_json, to_junit
 
 to_json(report, "results.json")                        # summary + completeness + every row
 to_junit(report, "junit.xml", thresholds={"exact_match": 1.0})
-diff = compare_runs(report, load_results("baseline.json"), tolerance=0.02)
+diff = compare_runs(report, load_results("baseline.json"), alpha=0.05)  # alpha: see --regression-alpha
 diff.metrics            # {"exact_match": {"baseline": 0.92, "current": 0.88, "delta": -0.04}}
 diff.regressed_rows     # [{"key": "id:w7", "metric": "exact_match", "baseline": 1.0, "current": 0.0}]
+diff.p_values           # {"exact_match": 0.3125}: chance explains a drop like this one
 diff.warnings           # partial runs, position-matched rows, a different primary metric
 ```
 

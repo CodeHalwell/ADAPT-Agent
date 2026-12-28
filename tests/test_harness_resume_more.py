@@ -25,6 +25,7 @@ from adapt_agent.harness import (
     Checkpoint,
     Event,
     FileStore,
+    Hooks,
     MemoryStore,
     RunFinished,
     RunResult,
@@ -949,3 +950,24 @@ def test_a_resumed_call_cut_off_by_the_time_limit_keeps_its_one_verdict() -> Non
     # Approved and checked again, it started: one verdict, not a denial after it.
     verdicts = [v.approved for v in done.decisions if v.phase == "call" and v.tool_use_id == "b"]
     assert verdicts == [True]
+
+
+def test_a_resumed_call_cut_off_before_its_tool_starts_keeps_its_one_verdict() -> None:
+    """A hook around the tool used up the time, after the gate had checked the call again."""
+
+    async def slow(ctx: Any, call: Any, call_next: Any) -> Any:
+        if call.name == "refund":
+            await asyncio.sleep(30)
+        return await call_next()
+
+    desk = Desk()
+    agent = make_agent(
+        desk, [refund_turn(), reply("unused")], hooks=Hooks(around_tool=slow), max_seconds=0.3
+    )
+    paused = agent.run("Refund order 1")
+    done = agent.resume(paused, decisions={"b": True})
+    assert done.stop_reason == "timeout" and ("refund", "1") not in desk.ran
+    verdicts = [v.approved for v in done.decisions if v.phase == "call" and v.tool_use_id == "b"]
+    assert verdicts == [True]
+    (answer,) = [c.result for c in done.trajectory.tool_calls if c.name == "refund"]
+    assert "was not run" in answer and "may have" not in answer
