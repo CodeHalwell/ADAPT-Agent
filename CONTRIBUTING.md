@@ -184,8 +184,9 @@ maintainer confirms it by applying the `spec-amendment` label. Say in the PR
 description which existing tests you changed and why.
 
 What you only add does not fail it: a name, a command or an option in the public
-API, an extra, or a test file for a new mutant. A new parameter has to be
-optional and come after the ones there are, as anything else breaks a caller.
+API, an extra, or a test file for a new mutant. A new option or parameter has to
+be optional, and a parameter also last or keyword-only, as anything else could
+break a caller.
 
 To run it locally:
 
