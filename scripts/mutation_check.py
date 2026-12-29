@@ -266,6 +266,8 @@ _TESTS_HARNESS_DECISIONS = tests("harness_decisions")
 _TESTS_HARNESS_ROLLOUT = tests("harness_rollout")
 _TESTS_HARNESS_REWARDS = tests("harness_rewards")
 _TESTS_HARNESS_COMPARING = tests("harness_comparing")
+_TESTS_HARNESS_BATCHING = tests("harness_batching")
+_TESTS_HARNESS_REPEATS = tests("harness_repeats")
 _TESTS_COST_OBJECTIVE = tests("optimize_cost_objective")
 _TESTS_NOISY_WINNER = tests("optimize_noisy_winner")
 _TESTS_SIGNIFICANCE = tests("optimizer_significance")
@@ -2098,7 +2100,7 @@ MUTANTS: tuple[Mutant, ...] = (
         _HARNESS_LOOP,
         "                self._last_text = self._text_before\n",
         "",
-        "a draft the router turned down is not the output of a run that then hits a limit",
+        "a draft the router turned down is not the output of a run that then hands over",
         tests=_TESTS_HARNESS_ROUTING,
     ),
     Mutant(
@@ -2730,7 +2732,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "harness-budget-calls-unanswered",
         _HARNESS_LOOP,
-        "                results.append(self._unrun(message, calls[index], _LIMIT_REASONS[limit]))\n",
+        "                results.append(self._unrun(message, calls[index], why))\n",
         "",
         "a budget stop answers every call in the last reply, so the history stays valid",
         tests=("tests/test_harness_budget.py",),
@@ -8205,7 +8207,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "reward-cheat-passes",
         _HARNESS_COLLECTING,
-        "abs(run.reward - wanted) <= ROUNDING",
+        "abs(max(run.reward, 0.0) - wanted) <= ROUNDING",
         "run.reward >= wanted - ROUNDING",
         "a cheat that scores is found before anything is trained on it",
         tests=_TESTS_HARNESS_REWARDS,
@@ -8213,10 +8215,58 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "reward-check-only-lowers",
         _HARNESS_REWARDS,
-        "                return Grade(0.0, failed=failed)\n",
+        "                return Grade(self.bounds[0], failed=failed)\n",
         "                pass\n",
         "a check that fails leaves the run with nothing",
         tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-failed-check-beats-penalty",
+        _HARNESS_REWARDS,
+        "Grade(self.bounds[0], failed=failed)",
+        "Grade(0.0, failed=failed)",
+        "a run that failed a check never scores more than one that was only penalised",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "reward-blocked-run-beats-penalty",
+        _HARNESS_COLLECTING,
+        "Grade(reward.bounds[0]), describe(stopped)",
+        "Grade(0.0), describe(stopped)",
+        "a run the gate stopped never scores more than one that was only penalised",
+        tests=_TESTS_HARNESS_REWARDS,
+    ),
+    Mutant(
+        "batch-waits-for-ever",
+        "adapt_agent/harness/batching.py",
+        "                async with asyncio.timeout(MAX_WAIT):\n",
+        "                async with asyncio.timeout(None):\n",
+        "runs that cannot all ask the model at once do not wait for one another for ever",
+        tests=_TESTS_HARNESS_BATCHING,
+    ),
+    Mutant(
+        "batch-replies-mixed-up",
+        "adapt_agent/harness/batching.py",
+        "    for asked, sample in zip(batch, samples, strict=True):\n",
+        "    for asked, sample in zip(batch, reversed(samples), strict=True):\n",
+        "each run is given the reply to its own prompt",
+        tests=_TESTS_HARNESS_BATCHING,
+    ),
+    Mutant(
+        "repeat-guard-runs-the-call",
+        _HARNESS_LOOP,
+        "            if limit is not None or self._repeating:\n",
+        "            if limit is not None:\n",
+        "a call that is made once too often is not run again",
+        tests=_TESTS_HARNESS_REPEATS,
+    ),
+    Mutant(
+        "limit-returns-reasoning",
+        _HARNESS_LOOP,
+        'return (self._last_text if limit == "handoff" else ""), limit',
+        "return self._last_text, limit",
+        "what the model wrote before a limit stopped it is not returned as its answer",
+        tests=("tests/test_harness.py",),
     ),
     Mutant(
         "reward-waits-for-nobody",

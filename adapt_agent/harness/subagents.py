@@ -109,6 +109,7 @@ _ENDINGS = {
     "refusal": "its model declined",
     "max_turns": "it reached its turn limit",
     "max_tool_calls": "it reached its tool-call limit",
+    "max_repeat_tool_calls": "it kept making the same tool call",
     "timeout": "it ran out of time",
     "budget": "a budget was spent",
     "pause_turn": "its model paused too many times",

@@ -207,7 +207,7 @@ def test_a_reply_that_spends_the_budget_has_its_calls_answered_without_running()
     assert [r.tool_use_id for r in answer.tool_results] == ["a", "b"]
     assert all(r.is_error and "budget was spent" in r.content for r in answer.tool_results)
     assert answered(result.messages)
-    assert result.output == "On it."
+    assert result.output == "" and result.messages[-2].text == "On it."
     assert result.trajectory.tool_names == ["act", "act"]
     assert "not run" in result.trajectory.tool_calls[0].result
     assert (result.usage.input_tokens, result.usage.output_tokens) == (80, 20)

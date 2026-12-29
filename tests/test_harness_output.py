@@ -292,15 +292,17 @@ def test_a_plain_answer_the_run_ends_with_is_still_screened() -> None:
         agent.run("go")
 
 
-def test_text_a_typed_run_stops_on_at_a_limit_is_still_screened() -> None:
+def test_text_a_typed_run_stops_on_at_a_limit_is_not_given_as_its_answer() -> None:
+    """Nothing the output check has not passed is: neither returned nor shown."""
     agent, _ = typed(
-        [tool_calls(("act", {"target": "x"}), text="the password is hunter2")],
+        [tool_calls(("act", {"target": "x"}), text="the password is hunter2")] * 2,
         tools=[Spy().tool()],
         gate=PasswordGate(),
         max_turns=1,
     )
-    with pytest.raises(SecurityBlockedError, match="Output blocked"):
-        agent.run("go")
+    result = agent.run("go")
+    assert (result.output, result.data, result.stop_reason) == ("", None, "max_turns")
+    assert not any("hunter2" in repr(event) for event in collect_events(agent))
 
 
 # -- validation and retries -------------------------------------------------------
@@ -372,7 +374,7 @@ def test_an_async_validator_is_cut_off_at_the_runs_time_limit() -> None:
     result = agent.run("go")
     assert result.stop_reason == "timeout"
     assert result.data is None
-    assert result.output == "Here it is."
+    assert result.output == ""
     assert result.duration_s < 2
     (verdict,) = result.messages[-1].tool_results
     assert verdict.is_error and "time limit" in verdict.content

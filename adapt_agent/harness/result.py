@@ -26,6 +26,7 @@ RUN_STOP_REASONS = frozenset(
         "pause_turn",
         "max_turns",
         "max_tool_calls",
+        "max_repeat_tool_calls",
         "timeout",
         "budget",
         "invalid_output",
@@ -315,10 +316,12 @@ class RunResult:
     adapter.
 
     Attributes:
-        output: The final assistant text. For a run that stopped at a limit,
-            the last text the model wrote (possibly ``""``). For an agent with
-            an ``output_type``, the JSON text of its typed answer, as the
-            gate's output check passed it.
+        output: The final assistant text. ``""`` for a run that a limit stopped
+            (``"max_turns"``, ``"max_tool_calls"``, ``"max_repeat_tool_calls"``,
+            ``"timeout"``, ``"budget"`` or ``"pause_turn"``): the model gave no
+            answer, and what it wrote on the way, its reasoning perhaps, is only
+            in :attr:`messages`. For an agent with an ``output_type``, the JSON
+            text of its typed answer, as the gate's output check passed it.
         messages: The conversation as it stands at the end, reusable as
             ``history=`` for the next run. After a summary it starts from the
             summary, and the messages it replaced are in :attr:`summaries`.
@@ -332,8 +335,9 @@ class RunResult:
             for the model -- never ``0.0`` for an unknown cost, so it cannot
             look free to a budget.
         stop_reason: ``"end_turn"``, ``"stop_sequence"``, ``"refusal"``, or a
-            limit: ``"max_turns"``, ``"max_tool_calls"``, ``"timeout"``,
-            ``"budget"`` (the agent's :class:`~adapt_agent.harness.budget.Budget`
+            limit: ``"max_turns"``, ``"max_tool_calls"``,
+            ``"max_repeat_tool_calls"`` (the model kept making the same calls,
+            under ``on_repeat="stop"``), ``"timeout"``, ``"budget"`` (the agent's :class:`~adapt_agent.harness.budget.Budget`
             was spent) or ``"pause_turn"`` (too many paused turns);
             ``"invalid_output"`` when no typed answer was accepted within the
             agent's ``output_retries``; ``"max_tokens"`` when a reply was cut

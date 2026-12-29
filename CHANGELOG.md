@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A harness run that a limit stopped has no output.** `RunResult.output` used to hold
+  the last text the model wrote, which could be its reasoning, so `if result.output:` took
+  a run with no answer for one that had answered. It is now `""` when `stop_reason` is
+  `max_turns`, `max_tool_calls`, `timeout`, `budget` or `pause_turn`. The text is still in
+  `result.messages`. Because it is no longer returned as an answer, the gate's output check
+  does not see it, and does not raise for it. As before, a stream or a run log shows such
+  text only once that check has passed it. An eval that scored that text now scores an
+  empty answer, so expect lower scores for an agent that runs into its limits.
+
+### Added
+
+All of this is in the agent harness, which is experimental.
+
+- **Rewards that penalise.** `Reward(..., bounds=(-1, 1))` lets a part return less than 0,
+  for a run that did worse than nothing. A check in `require=` that fails, or a run the gate
+  stopped, then gets the lowest reward and not 0, which would have been a way out of a
+  penalty. `collect`, `check_reward`, `compare`, evaluation and `optimize` all take such a
+  reward, except for a search with `objective="cost"`, which refuses it. See
+  [Penalties](docs/training.md#penalties).
+- **Sampling many runs in one call.** With `SampledPolicy(..., sample_batch=...)`, `collect`
+  and `compare` give your model the prompts of all the runs that are waiting for it, up to
+  `concurrency` at a time, where it used to be asked for one reply after another. See
+  [Sample many runs at once](docs/training.md#sample-many-runs-at-once).
+- **A limit on repeated tool calls.** `Agent(max_repeat_tool_calls=2)` stops a model that
+  makes the same calls turn after turn, such as one that keeps sending code with the same
+  syntax error. The calls are not run, and the model is told to try something else, or
+  with `on_repeat="stop"` the run ends with the new stop reason `max_repeat_tool_calls`. See
+  [Repeated calls](docs/harness.md#repeated-calls).
+
+### Fixed
+
+- **The code interpreter's model is told what the sandbox does not run.** Monty has no
+  `yield` or `del`, and a method of a built-in type can be called but not passed on, so
+  `min(prices, key=prices.get)` failed with `'dict' object has no attribute 'get'` and cost
+  a turn. The description of `run_code` now says so, and gives the form that works.
+
 ## [0.14.0] - 2026-12-29
 
 **Upgrading from 0.13.1:** nothing public was removed or renamed, and what 0.13.1 saved
