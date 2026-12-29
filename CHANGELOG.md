@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-30
+
+**Upgrading from 0.14.0:** if you do not use the agent harness, there is nothing to
+change. If you do, look for code that reads `result.output` without checking
+`result.stop_reason`: it is now empty when a limit stopped the run. Nothing public was
+removed or renamed, and what 0.14.0 saved still loads. If you installed the agent skill
+in a project, run `adapt install skill adapt-agent --force` to bring it up to date.
+
 ### Changed
 
 - **A harness run that a limit stopped has no output.** `RunResult.output` used to hold
@@ -4185,7 +4193,8 @@ package that actually installs and is usable end to end.
   optimization, adversarial defense, evaluation, observability, patches, and the
   `adapt-agent` CLI (`info` command).
 
-[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/CodeHalwell/ADAPT-Agent/compare/v0.12.0...v0.13.0
