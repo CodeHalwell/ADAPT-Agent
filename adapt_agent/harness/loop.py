@@ -45,6 +45,8 @@ One run, in order::
          the router's check_drafts did not -> once, the run moves to the
          agent's own model and goes on)
         (budget spent -> answer every call as not run; stop)
+        (max_repeat_tool_calls=: the same calls as in that many turns before -> answer
+         every call as not run; on_repeat="stop" -> stop)
         run each tool call (below); append one user message holding every result, in order
         (a call waits, for approval under approve=DEFER or for a deferred tool's
          result -> the turn's other calls are answered; the run pauses, its
@@ -204,6 +206,7 @@ from adapt_agent.harness.output import (
     output_schema,
     run_validators,
 )
+from adapt_agent.harness.repeats import REPEATED, repeated_turns, unsummarized
 from adapt_agent.harness.result import (
     ALLOWED,
     APPROVAL,
@@ -346,6 +349,7 @@ _GENAI_PROVIDERS = {
 
 _LIMIT_REASONS = {
     "max_tool_calls": "the run's tool-call limit was reached",
+    "max_repeat_tool_calls": "the same call was made too many turns running",
     "timeout": "the run's time limit was reached",
     "budget": "the run's budget was spent",
     "handoff": "the conversation was handed to another agent",
@@ -842,6 +846,8 @@ class _Run:
         # The arguments the gate saw of each call, by id(): the call's as it runs, and its entry's.
         self._seen: dict[int, tuple[ToolUseBlock | ToolCall, Mapping[str, Any]]] = {}
         self._batch_failed = False
+        # Whether this turn makes the same calls once too often, so that none of them runs.
+        self._repeating = False
         # Each verdict's place in a concurrent group (ids can repeat, or be empty), to sort them.
         self._places: dict[int, int] = {}
         self.summarize = summarizer(agent.context)
@@ -1033,7 +1039,7 @@ class _Run:
     def _set_pause_state(self) -> None:
         """Set what the run keeps to pause and resume: the turn it pauses in
         and its calls that wait, and on resume, the answers given for them."""
-        # The last text the model wrote, and the paused turns resumed so far.
+        # The last text the model wrote (see _ended_by), and the paused turns resumed so far.
         self._last_text = ""
         # What it was before the last turn, for a turn whose answer the router turns down.
         self._text_before = ""
@@ -1207,13 +1213,20 @@ class _Run:
                 await self._by_deadline(self._load_tools(opening))
         except _DeadlineReached:
             self._close_paused(_LIMIT_REASONS["timeout"])
-            return self._last_text, "timeout"
+            return self._ended_by("timeout")
         if self._paused is None:
             return None
         ended = await self._answer_paused()
         if ended is None:
             return None
-        return ("" if ended == AWAITING_APPROVAL else self._last_text), ended
+        return self._ended_by(ended)
+
+    def _ended_by(self, limit: str) -> tuple[str, str]:
+        """How a run that ``limit`` stopped ends: with no output. The model had not
+        given its answer, and what it wrote on the way there, its reasoning
+        perhaps, is not one. The history keeps it. A transfer is no such limit:
+        the text beside it is the last thing the agent had to say."""
+        return (self._last_text if limit == "handoff" else ""), limit
 
     async def _turn(self) -> tuple[str, str] | None:
         """One turn: the model call, then what its response asks for. Returns
@@ -1223,9 +1236,9 @@ class _Run:
         its answer, so that is where the checkpoint is put.
         """
         if self.turns >= self.agent.max_turns:
-            return self._last_text, "max_turns"
+            return self._ended_by("max_turns")
         if self._expired():
-            return self._last_text, "timeout"
+            return self._ended_by("timeout")
         await self._save()
         if self.turns and await self.routing.next_turn(self.turns + 1, self.messages):
             self._take_route()
@@ -1234,12 +1247,12 @@ class _Run:
                 await self._maybe_summarize()
             response = await self._call_model()
         except _DeadlineReached:
-            return self._last_text, "timeout"
+            return self._ended_by("timeout")
         except _BudgetReached:
-            return self._last_text, "budget"
+            return self._ended_by("budget")
         except _TIMEOUTS:
             if self._expired():
-                return self._last_text, "timeout"
+                return self._ended_by("timeout")
             raise
         return await self._act_on(response, self._take(response))
 
@@ -1300,7 +1313,7 @@ class _Run:
         try:
             return await self._final_result(message)
         except _DeadlineReached:
-            return self._last_text, "timeout"
+            return self._ended_by("timeout")
 
     async def _no_calls(self, response: ModelResponse, message: Message) -> tuple[str, str] | None:
         """A turn with no tool calls: the run's answer, or ``None`` to carry
@@ -1312,7 +1325,7 @@ class _Run:
             await self._show(message)
             self._pauses += 1
             if self._pauses > self.agent.max_pause_turns:
-                return self._last_text, "pause_turn"
+                return self._ended_by("pause_turn")
             return None
         if self.typed is not None:
             return await self._plain_answer(message)
@@ -1339,10 +1352,10 @@ class _Run:
         results, limit = await self._run_calls(message)
         if self._waiting:
             self._paused = Paused(message, results, list(self._waiting))
-            return "", AWAITING_APPROVAL
+            return self._ended_by(AWAITING_APPROVAL)
         self.messages.append(Message("user", every_answer(results)))
         if limit is not None:
-            return self._last_text, limit
+            return self._ended_by(limit)
         if failed_turns(self.messages) >= FAILED_TURNS:
             self._escalate(FAILING_TOOLS)
         return None
@@ -2149,18 +2162,25 @@ class _Run:
         other calls are answered as usual, groups included. If a limit stops
         the turn, the run ends there, so the calls that wait are answered as
         not run for it instead.
+
+        No call runs in a turn that repeats the ones before it once too often
+        (see :mod:`~adapt_agent.harness.repeats`). Unless that ends the run,
+        its calls count as handled, as refused ones do.
         """
         calls = message.tool_calls
         results: list[ToolResultBlock | None] = []
         limit: str | None = None
         self._waiting, self._waiting_ids = [], set()
         self._passed, self._begun = {}, set()
+        self._repeating = self._repeats()
         index = 0
         while index < len(calls):
             if limit is None:
                 limit = self._limit_reached()
-            if limit is not None:
-                results.append(self._unrun(message, calls[index], _LIMIT_REASONS[limit]))
+            if limit is not None or self._repeating:
+                why = REPEATED if limit is None else _LIMIT_REASONS[limit]
+                results.append(self._unrun(message, calls[index], why))
+                self.processed += limit is None
                 index += 1
                 continue
             group = self._group(calls, index)
@@ -2288,6 +2308,16 @@ class _Run:
             self._waiting = []
         return limit
 
+    def _repeats(self) -> bool:
+        """Whether the turn the history ends with makes the same calls as the turns
+        before it, one turn more often than the agent allows. Turns that a summary
+        has replaced since still count."""
+        most = self.agent.max_repeat_tool_calls
+        if most is None:
+            return False
+        replaced = [summary.replaced for summary in self.summaries]
+        return repeated_turns(unsummarized(self.messages, replaced, self._kept)) > most
+
     def _limit_reached(self) -> str | None:
         """The limit that stops the reply's next call from running, if any.
 
@@ -2303,6 +2333,8 @@ class _Run:
         limit = self.agent.max_tool_calls
         if limit is not None and self.processed >= limit:
             return "max_tool_calls"
+        if self._repeating and self.agent.on_repeat == "stop":
+            return "max_repeat_tool_calls"
         return "timeout" if self._expired() else None
 
     def _group(self, calls: Sequence[ToolUseBlock], start: int) -> list[ToolUseBlock]:

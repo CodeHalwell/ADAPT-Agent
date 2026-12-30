@@ -16,7 +16,7 @@ It is a small loop, not another framework: one agent (or a few, run as a
 server's, the few a [dotfetch registry](#tools-from-dotfetch) has for the
 task, or a [sandbox for the model's own code](#code-interpreter)), and a model
 provider, with fallbacks if you want them. It is
-**experimental** in 0.14.0, and its API may change before it is declared
+**experimental** in 0.15.0, and its API may change before it is declared
 stable. The design, including what is planned next, is in
 [`design/harness.md`](https://github.com/CodeHalwell/ADAPT-Agent/blob/main/design/harness.md).
 
@@ -829,6 +829,7 @@ few-shot text, so the part that stays the same from run to run comes first.
 | `refusal` | The model declined. Any tool calls in that turn are not run. |
 | `max_turns` | `max_turns` model calls were made (default 10). |
 | `max_tool_calls` | `max_tool_calls` tool calls were handled (refused and invalid ones count); the rest of that turn's calls were answered without running. |
+| `max_repeat_tool_calls` | The model kept making the same tool calls, and the agent has `on_repeat="stop"` (see [below](#repeated-calls)). |
 | `timeout` | `max_seconds` passed. A tool still running is answered as one that did not finish (see below). |
 | `budget` | The run spent its [budget](#budgets). The tool calls in the reply that spent it were answered without running. |
 | `pause_turn` | The provider paused more than `max_pause_turns` times in a row (default 5). Shorter pauses are resumed automatically. |
@@ -838,6 +839,11 @@ few-shot text, so the part that stays the same from run to run comes first.
 | `handoff` | A step of a [handoff](#composition) handed the conversation to another agent with a `transfer_to_<agent>` call. Any later calls in that turn were answered without running. |
 | `error` | In a [run log](#run-logs) only: the run raised, so there is no `RunResult`. |
 
+**A run that a limit stopped has no output.** With any of `max_turns`,
+`max_tool_calls`, `max_repeat_tool_calls`, `timeout`, `budget` and `pause_turn`,
+`result.output` is `""`: the model never gave an answer. What it wrote on the way, which
+may be its reasoning, is in `result.messages`.
+
 A turn cut off by the token limit or the context window raises
 `TruncatedResponseError`, and its tool calls are not run: they may be
 incomplete.
@@ -846,6 +852,42 @@ A tool that `max_seconds` cuts off may have done its work, and a plain function
 runs on to its end. So its call is answered as one that did not finish and may have
 taken effect, which tells the model to check before it makes the call again. A call
 whose tool had not started is answered as not run.
+
+### Repeated calls
+
+A small model that gets an error can answer it with the very call that caused it, turn
+after turn, until its turns run out. `max_repeat_tool_calls=2` lets it make the same
+calls in two turns running. In the next such turn they are not run:
+
+```python
+from adapt_agent.harness import Agent, ScriptedProvider, tool
+from adapt_agent.harness.testing import tool_calls
+
+
+@tool
+def order_status(order_id: str) -> str:
+    """Look up an order."""
+    raise LookupError("no such order")
+
+
+again = tool_calls(("order_status", {"order_id": "7"}))
+model = ScriptedProvider([again, again, again, "I can't find order 7."])
+result = Agent(model=model, tools=[order_status], max_repeat_tool_calls=2).run("Order 7?")
+
+print(result.messages[-2].tool_results[0].content)
+# Tool call 'order_status' was not run: you made the same call, with the same arguments, ...
+```
+
+- **`on_repeat="warn"`**, the default, tells the model so and lets it try something else.
+  `on_repeat="stop"` ends the run, with `stop_reason="max_repeat_tool_calls"`.
+- **A turn is a repeat if it makes no call that the turn before it did not make.** An agent
+  that edits a file and runs the same tests each turn is not repeating itself.
+- **Turns that a summary replaced still count**, so an agent with a
+  `Summarize` [context policy](#context-management) is held to the same limit.
+- **What the calls returned is not looked at.** An agent that asks again and again
+  whether a job has finished needs a limit that leaves room for that.
+- It covers every tool, `run_code` of a [code interpreter](#code-interpreter) included, but
+  not the calls that the code itself makes. A sub-agent has a limit of its own.
 
 ### Budgets
 
@@ -1756,8 +1798,8 @@ What resuming does:
   gained an argument. To find out, a `default_factory` may run more than once.
 - It is the same run: the run id, turns, tool calls, spend, taint and state
   (`RunContext.state`, which policy rules read as `session_state`) carry on,
-  and the result covers all of it. `max_turns`, `max_tool_calls` and the
-  budget cover the whole run; `max_seconds` bounds each stretch on its own, so
+  and the result covers all of it. `max_turns`, `max_tool_calls`,
+  `max_repeat_tool_calls` and the budget cover the whole run; `max_seconds` bounds each stretch on its own, so
   time spent waiting for a person is not counted, and `duration_s` adds up the
   stretches.
 - The agent must be the one that ran it: the same name, offering the tools
@@ -2731,7 +2773,10 @@ of an error, since the code chose what it says.
 
 **What the sandbox allows.** Monty is not CPython. It runs a subset of the
 language, with part of the standard library (`json`, `re`, `math`, `datetime`,
-`statistics`, `collections` and others) and no third-party packages: no NumPy.
+`statistics`, `collections` and others) and no third-party packages: no NumPy. It has no
+`yield` or `del`, and a method of a built-in type can only be called, not passed to
+something else: `min(prices, key=prices.get)` fails, and `key=lambda k: prices[k]` works. The
+model is told this in the tool's description.
 Files, environment variables, the network and other processes are out of reach,
 and `time.sleep` returns at once. The interpreter's `tools` are the only way out,
 and they run in your process as any tool does, so give it only what you would

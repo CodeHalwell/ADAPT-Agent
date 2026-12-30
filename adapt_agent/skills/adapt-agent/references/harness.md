@@ -81,9 +81,9 @@ controls.
 `retrieval` (what a dotfetch source chose), `run_id`.
 
 `stop_reason` is `end_turn` or `stop_sequence` when the model finished. Otherwise
-it is `refusal`, `max_turns`, `max_tool_calls`, `timeout`, `budget`, `pause_turn`,
-`awaiting_approval`, `invalid_output` or, in a composition, `handoff`. Check it
-before using `output`. A blocked input or answer raises `SecurityBlockedError`
+it is `refusal`, `max_turns`, `max_tool_calls`, `max_repeat_tool_calls`, `timeout`,
+`budget`, `pause_turn`, `awaiting_approval`, `invalid_output` or, in a composition,
+`handoff`. Check it before using `output`, which is empty when a limit stopped the run. A blocked input or answer raises `SecurityBlockedError`
 (from `adapt_agent.exceptions`). A refused tool call does not: the model is told,
 and carries on.
 
@@ -154,6 +154,8 @@ up to `output_retries` times. Then the run stops with `invalid_output`.
 - `max_turns`, `max_tool_calls`, `max_seconds`, `budget=Budget(tokens=..., cost=...)`.
   A cost budget needs a price for each model, set with
   `adapt_agent.optimization.pricing.set_model_prices`.
+- `max_repeat_tool_calls=2` stops a model that makes the same calls turn after turn: they
+  are not run and it is told so, or with `on_repeat="stop"` the run ends.
 - `retry=RetryPolicy(attempts=3)` and `fallbacks=["provider:model"]` cover transient
   errors only.
 - `context=Summarize(trigger_tokens=...)` works with any provider.
@@ -217,7 +219,9 @@ def build(tools):
   gate and the approver under its own name, so an allowlist needs `run_code` *and* those
   names. A refused call raises `RuntimeError` in the code; under `approve=DEFER` a call
   that needs approval is refused, so give such a tool to the agent directly. Set
-  `max_tool_calls`, which counts these calls too. Needs `adapt-agent[monty]`.
+  `max_tool_calls`, which counts these calls too. The sandbox has no `yield` or `del`, and
+  takes `key=lambda k: d[k]` but not `key=d.get`; the model is told. Needs
+  `adapt-agent[monty]`.
 - `context_providers=[Memory(store=store, scope=lambda ctx: ctx.deps.user_id)]`
   keeps notes between runs, one scope for each user.
 
@@ -279,8 +283,11 @@ check_reward(build_agent, tasks, reward=reward, world=shop, honest=solve, cheats
   `check_same_thread=False`).
 - A reward is 0 to 1: the average of its parts (functions like `refund_made`, or any
   metric; `weights=` changes the balance), and 0 if a check in `require=` fails.
-- `check_reward` raises unless every honest script scores 1 and every cheat 0. Write
-  a cheat for each way to look finished without doing the job.
+- `Reward(..., bounds=(-1, 1))` lets a part return less than 0 for a run that did worse
+  than nothing, such as a refund of the wrong order. A failed check, or a run the gate
+  stopped, then scores -1. The highest is always 1. `objective="cost"` refuses it.
+- `check_reward` raises unless every honest script scores 1 and every cheat 0 or less.
+  Write a cheat for each way to look finished without doing the job.
 - `evaluate_agent(agent, tasks, metrics=reward, world=shop)` and
   `agent.optimize(...)` take the same two. Pass `world=` or `deps=`, not both. A row
   whose world broke is left out of the score.
@@ -311,10 +318,15 @@ and `compare` can then hold the trained model to it.
 - If you write `render` for another trainer, encode what a message says as plain text,
   or a tool result that spells out a control token (`<|im_end|>`) can end its turn and
   write another. On Tinker the renderer sees to it.
-- A task that is always or never solved teaches nothing. `collect(agent, tasks,
-  reward=, world=, runs=8).summary()` lists those.
+- A task that is always or never solved teaches nothing, unless penalties tell its runs
+  apart. `collect(agent, tasks, reward=, world=, runs=8).summary()` lists those.
 - For another trainer, `SampledPolicy(render, sample, parse)` as the model puts the
   exact tokens and log-probabilities in `result.rollout`. The harness never saves them.
+  Have `parse` return reasoning as `RawBlock(SampledPolicy.name, reasoning)`, not as text,
+  or it is part of `result.output`.
+- For a model on the user's own GPU, add `sample_batch=`: a function of the prompts and
+  `max_tokens` that returns a `Sample` for each prompt, in order. `collect` then samples
+  the runs that are waiting together, up to `concurrency=` (8 by default) at a time.
 
 Example 34 has all of it in one script, and spends nothing unless told to.
 

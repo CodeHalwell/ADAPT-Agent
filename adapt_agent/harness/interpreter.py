@@ -87,8 +87,9 @@ reading all of it: print only what you need.
 
 The sandbox runs a subset of Python. It has json, re, math, datetime, statistics, \
 collections, itertools and a few more standard modules, but no third-party \
-packages, files or network. Variables last from one call to the next while you \
-work on a request."""
+packages, files or network. There is no yield or del, and a method of a built-in \
+type can only be called, not passed on: write key=lambda k: d[k], not key=d.get. \
+Variables last from one call to the next while you work on a request."""
 
 #: What introduces the functions in the tool's description.
 FUNCTIONS = """\

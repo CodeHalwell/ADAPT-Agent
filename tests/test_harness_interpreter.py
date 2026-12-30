@@ -857,6 +857,27 @@ def test_code_that_runs_out_of_time_or_memory_is_stopped(lines: list[str], error
 
 
 @pytest.mark.usefixtures("real_only")
+@pytest.mark.parametrize(
+    ("refused", "instead"),
+    [
+        ("min(prices, key=prices.get)", "min(prices, key=lambda k: prices[k])"),
+        ("sorted(prices, key=str.lower)[0]", "sorted(prices, key=lambda k: k.lower())[0]"),
+        ("def each():\n    yield 'b'\nlist(each())[0]", "[each for each in 'b'][0]"),
+        ("del prices['a']\nlist(prices)[0]", "prices.pop('a')\nlist(prices)[0]"),
+    ],
+)
+def test_the_model_is_told_what_it_would_trip_over(refused: str, instead: str) -> None:
+    """Each cost a live model a turn to find out. When Monty takes one of them, this
+    fails, and the description can say less."""
+    prices = "prices = {'a': 2, 'b': 1}\n"
+    turns = [code(prices + refused), code(prices + instead, id="c2")]
+    first, second = shown(agent(turns).run("go"))
+    assert first.startswith(ERROR_NOTE) and second in ("a", "b")
+    for told in ("no yield or del", "key=lambda k: d[k], not key=d.get"):
+        assert told in interpreter.DESCRIPTION
+
+
+@pytest.mark.usefixtures("real_only")
 def test_a_worker_that_dies_is_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
     sessions: list[Any] = []
     checkout = interpreter.Sandbox._new_session

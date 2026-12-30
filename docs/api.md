@@ -829,7 +829,7 @@ this is an index of the names it exports.
 | `RunContext` | Dependencies and state a tool may read and the model never sees. | [Run context](harness.md#dependencies-and-the-run-context) |
 | `Hooks`, `HookContext`, `ModelRequest` | Your own code at fixed points in a run. | [Hooks](harness.md#hooks) |
 | `Approver`, `DEFER`, `Checkpoint` | Approving a call, or pausing the run until a person decides. | [Approvals](harness.md#approvals), [pausing and resuming](harness.md#pausing-and-resuming) |
-| `Budget` | A limit on a run's tokens or cost. | [Budgets](harness.md#budgets) |
+| `Budget` | A limit on a run's tokens or cost. | [Budgets](harness.md#budgets), [the other limits](harness.md#stop-reasons-and-limits) |
 | `Router`, `Route`, `Ask`, `RoutingDecision` | Lighter models for easy runs, questions about tool calls, and what was decided. | [Fast and slow thinking](harness.md#fast-and-slow-thinking) |
 | `SystemOne`, `DecisionModel`, `Decision`, `YesNo`, `Choice`, `Score`, `YesNoAnswer`, `ChoiceAnswer`, `ScoreAnswer`, `ScriptedDecisions` | The model that decides, its questions and answers, and a scripted one for tests. | [Fast and slow thinking](harness.md#fast-and-slow-thinking) |
 | `RetryOutput` | Sending a typed answer back to be corrected. | [Typed output](harness.md#typed-output) |
@@ -849,7 +849,7 @@ this is an index of the names it exports.
 | `Reward`, `Grade`, `check_reward`, `RewardCheckError` | Scoring a run by what it did, and testing that score. | [Tasks, worlds and rewards](training.md#tasks-worlds-and-rewards) |
 | `collect`, `acollect`, `Collected`, `Group`, `ScoredRun` | Running each task several times and scoring the runs. | [Collect the runs](training.md#collect-the-runs) |
 | `compare`, `Comparison` | Whether a trained agent beats the others on tasks it has not seen. | [Was it worth it?](training.md#was-it-worth-it) |
-| `SampledPolicy`, `Sample`, `Rollout`, `Segment`, `SampledCall` | A model that works in tokens, and the record of a run on one. `adapt_agent.harness.tinker` has the one for Tinker. | [The record of a run](training.md#the-record-of-a-run), [Train on Tinker](training.md#train-on-tinker) |
+| `SampledPolicy`, `Sample`, `Rollout`, `Segment`, `SampledCall` | A model that works in tokens, and the record of a run on one. `adapt_agent.harness.tinker` has the one for Tinker. | [The record of a run](training.md#the-record-of-a-run), [Sample many runs at once](training.md#sample-many-runs-at-once), [Train on Tinker](training.md#train-on-tinker) |
 | `ScriptedPolicy` | A scripted model that leaves such a record, for tests. | [The record of a run](training.md#the-record-of-a-run) |
 | `ScriptedProvider` | A scripted model, for tests and examples. `reply` and `tool_calls` are in `adapt_agent.harness.testing`. | [Testing](harness.md#testing-with-a-scripted-model) |
 | `Message`, `ModelResponse`, `ToolSpec`, `WITHHELD` | The conversation as the harness holds it, and the placeholder for text the gate withheld. | [Streaming](harness.md#streaming) |

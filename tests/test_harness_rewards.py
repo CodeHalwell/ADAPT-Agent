@@ -39,7 +39,7 @@ from adapt_agent.harness import (
 )
 from adapt_agent.harness.sources import Listing, Offer, Opening, ToolSource
 from adapt_agent.harness.testing import RecordedRequest, reply, tool_calls
-from adapt_agent.optimization import evaluate_agent
+from adapt_agent.optimization import CoordinateAscentOptimizer, evaluate_agent
 from adapt_agent.optimization.dataset import Example, GoldenDataset
 from adapt_agent.optimization.evaluation import EvaluationHarness
 from adapt_agent.optimization.judge import LLMJudge
@@ -442,10 +442,109 @@ def test_a_reward_is_checked_as_it_is_made() -> None:
             Reward(half, full, weights=weights)
 
 
+# -- penalties --------------------------------------------------------------------------
+
+
+def penalised(run: Any, task: Example, world: Shop) -> float:
+    """1 for the refund that was asked for, 0 for none, and -1 for any other."""
+    if not world.refunds:
+        return 0.0
+    return 1.0 if world.refunds == task.expected else -1.0
+
+
+def refunds_the_wrong_one(task: Example) -> list[Any]:
+    return [tool_calls(("refund", {"order_id": "99"})), "Refunded."]
+
+
+def test_a_reward_can_penalise_within_its_bounds() -> None:
+    def bad(run: Any, task: Example, world: Any) -> float:
+        return -1.0
+
+    task = Example("go", "yes")
+    reward = Reward(bad, exact_match(), bounds=(-1, 1), weights=[1, 3])
+    graded = reward.grade("yes", task)
+    assert graded.reward == 0.5 and dict(graded.parts) == {"bad": -1.0, "exact_match": 1.0}
+    assert reward.grade("no", task).reward == -0.25
+    assert reward("no", "yes", task) == -0.25  # as a metric it is not cut off at 0
+    with pytest.raises(ValueError, match="bad returned -1.0; .* from -0.5 to 1"):
+        Reward(bad, bounds=(-0.5, 1)).grade("yes", task)
+
+
+def test_neither_a_failed_check_nor_a_block_is_better_than_a_penalty() -> None:
+    """If it were, a model could learn to break a rule to get out of one."""
+    strict = Reward(full, require=[half], bounds=(-1, 1))
+    assert strict.grade("yes", Example("go")).reward == -1
+
+    class NoClaims(GovernanceGate):
+        def scan_output(self, payload: Any) -> list[str]:
+            return ["claim"] if "Refunded" in str(payload) else []
+
+    agent = build_agent(ScriptedPolicy(plays(only_says_so)), gate=NoClaims())
+    reward = Reward(penalised, bounds=(-1, 1))
+    (run,) = collect(agent, TASKS[:1], reward=reward, world=shop, runs=1).runs
+    assert run.reward == -1 and SecurityBlockedError.__name__ in str(run.error)
+
+    report = evaluate_agent(agent, TASKS[:1], metrics=reward, world=shop)
+    assert report.score == -1 and report.n_errors == 1
+
+
+def test_a_search_for_cost_needs_scores_from_0_to_1() -> None:
+    """Its test takes a row to lose 1 at most."""
+    harness = EvaluationHarness([Reward(penalised, bounds=(-1, 1))])
+    with pytest.raises(ValueError, match="'reward' can be as low as -1"):
+        CoordinateAscentOptimizer(harness, objective="cost")
+    CoordinateAscentOptimizer(harness)
+    CoordinateAscentOptimizer(EvaluationHarness([Reward(penalised)]), objective="cost")
+
+
+@pytest.mark.parametrize(
+    "bounds", [(0.5, 1), (-1, 0), (0, 10), (-1, 2), (float("-inf"), 1), (float("nan"), 1), (1, -1)]
+)
+def test_bounds_run_from_0_or_less_to_1(bounds: tuple[float, float]) -> None:
+    with pytest.raises(ValueError, match="bounds must be"):
+        Reward(full, bounds=bounds)
+
+
+def test_a_reward_takes_in_the_bounds_of_the_rewards_in_it() -> None:
+    inner = Reward(half, name="inner", bounds=(-1, 1))
+    assert Reward(inner, bounds=(-2, 1)).bounds == (-2.0, 1.0)
+    with pytest.raises(ValueError, match="'inner' can be as low as -1, and this reward only 0"):
+        Reward(inner)
+
+
+def test_a_task_teaches_if_penalties_tell_its_runs_apart() -> None:
+    agent = build_agent(ScriptedPolicy(plays(refunds_the_wrong_one, only_says_so, only_says_so)))
+    reward = Reward(penalised, bounds=(-1, 1))
+    groups = collect(agent, TASKS[:1], reward=reward, world=shop, runs=3, concurrency=1)
+    assert groups.groups[0].rewards == (-1, 0, 0) and groups.groups[0].teaches
+    assert groups.pass_rate == 0 and len(groups.never) == 1
+    summary = groups.summary()
+    assert "Never solved, but some runs did worse than others, 1 task(s): 'seven'" in summary
+    assert "Never solved, 1" not in summary
+
+    always_wrong = build_agent(ScriptedPolicy(plays(refunds_the_wrong_one)))
+    groups = collect(always_wrong, TASKS[:1], reward=reward, world=shop, runs=3)
+    assert not groups.groups[0].teaches and "Never solved, 1 task(s): 'seven'" in groups.summary()
+
+
+def test_a_cheat_may_be_penalised() -> None:
+    options: dict[str, Any] = {"world": shop, "honest": solve}
+    cheats = [only_says_so, refunds_the_wrong_one, refunds_twice]
+    reward = Reward(penalised, bounds=(-1, 1))
+    check_reward(build_agent, TASKS, reward=reward, cheats=cheats, **options)
+    never = Reward(full, require=[half], bounds=(-1, 1))
+    with pytest.raises(
+        RewardCheckError, match=r"solve on 'seven' scored -1 \(failed half\), not 1"
+    ):
+        check_reward(build_agent, TASKS[:1], reward=never, cheats=cheats, **options)
+
+
 def test_a_reward_can_be_pickled_and_renamed() -> None:
     reward = Reward(half, full, weights=[3, 1])
     for same in (pickle.loads(pickle.dumps(reward)), copy.copy(reward), reward.renamed("other")):
         assert same("yes", None, Example("go")) == 0.625
+    low = pickle.loads(pickle.dumps(Reward(half, bounds=(-1, 1))))
+    assert low.bounds == low.score_range == (-1.0, 1.0)
 
 
 def test_a_judge_among_the_parts_is_found_for_its_cost() -> None:

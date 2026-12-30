@@ -57,6 +57,10 @@ sampled reply, and sampled ids back to text and tool calls. For Tinker they are
   refuses any other setting, such as a temperature.
 - **A reply that is cut off ends the run** with `stop_reason="max_tokens"`, so it
   can be scored. With any other provider it raises.
+- **Reasoning is not the answer.** If your `parse` returns the model's reasoning as text,
+  it becomes part of `result.output`. Return it as `RawBlock(SampledPolicy.name, reasoning)`
+  (from `adapt_agent.core.messages`): `render` is still given it in the history, and
+  `output` leaves it out.
 - **A paused or resumed run is half a record.** Its `rollout.complete` is
   `False`, and it should not be trained on.
 
@@ -114,10 +118,10 @@ run has one to itself, which stays open until the run has been graded and is the
 cleared away. Tools run on worker threads, so it must allow that. A call or a tool
 that overran its timeout may still be running, and keeps the world open until it ends.
 
-**A reward** scores a run from 0 to 1. Its parts are functions like the one
+**A reward** scores a run from 0 to 1, or from [less than 0](#penalties). Its parts are functions like the one
 above, any [metric](evals.md), or both, averaged by `weights=` if you give
-them. If a check in `require=` does not get a full score, the reward is 0,
-whatever the rest says:
+them. If a check in `require=` does not get a full score, the reward is the lowest
+there is, whatever the rest says:
 
 ```python
 from adapt_agent.optimization.trajectory import no_forbidden_tools
@@ -125,12 +129,37 @@ from adapt_agent.optimization.trajectory import no_forbidden_tools
 reward = Reward(refund_made, require=[no_forbidden_tools(["delete_*"])])
 ```
 
+### Penalties
+
+Some runs are worse than doing nothing: they refund the wrong order, or make up a field.
+`bounds=(-1, 1)` lets a part return less than 0 for those:
+
+```python
+def refund_made(run, task, db):
+    refunds = [order for (order,) in db.execute("SELECT * FROM refunds")]
+    if refunds and refunds != task.expected:
+        return -1.0  # the wrong order: worse than none
+    return refunds == task.expected
+
+
+reward = Reward(refund_made, bounds=(-1, 1))
+```
+
+- **The highest reward is always 1**, which is what "solved" means. The lowest is yours to
+  set. A part that returns anything outside the bounds leaves its run ungraded.
+- **A failed check in `require=`, or a run the gate stopped, gets the lowest reward.** If it
+  got 0, a model could learn to break a rule to get out of a penalty.
+- **A task that is never solved can still teach something**, if some of its runs were
+  penalised and others were not. The summary lists such tasks on a line of their own.
+- Evaluation and the optimiser see the penalties too, so a mean score can be less than 0.
+  A search with `objective="cost"` refuses such a reward, as its test needs scores from 0 to 1.
+
 ### Test the reward first
 
 A model trained on a score learns whatever gets the score. If a run can win
 without doing the job, the model will find out. `check_reward` plays scripts in
 place of the model, behind the same tools and gate, and raises unless every honest
-script scores 1 and every cheat 0:
+script scores 1 and every cheat 0 or less:
 
 ```python
 def solve(task):
@@ -162,13 +191,41 @@ solved teaches it nothing, and the summary lists those.
   up, a provider was down, the grader raised, or a tool that overran its timeout was
   still changing the world. It is left out and listed with its error. A 0 would teach the model that its answer was wrong.
 - **A run that reached its turn or token limit** is graded on what it did.
-- **The gate stays on.** A run it stops scores 0. A call it blocks is in
+- **The gate stays on.** A run it stops gets the lowest reward, 0 by default. A call it blocks is in
   `run.blocked`, beside the reward, and changes it only if a check in `require=`
   looks for that.
 - **Nobody is there to approve a call**, so an agent with `approve=DEFER` is
   refused.
 - **A tool that fails** is answered with its error, as in any run. If that should
   not count against the model, have the reward raise when it finds one.
+
+### Sample many runs at once
+
+A model on your own GPU answers a batch of prompts in little more time than one. Give the
+policy a `sample_batch`, and `collect` calls it with the prompts of all the runs that are
+waiting for the model:
+
+```python
+from adapt_agent.harness import Sample, SampledPolicy
+
+
+def sample_batch(prompts, max_tokens):  # a list of prompts, each a sequence of token ids
+    replies = generate(prompts, max_tokens)  # one call to your model
+    return [Sample(ids, logprobs) for ids, logprobs in replies]  # in the same order
+
+
+policy = SampledPolicy(render, parse=parse, sample_batch=sample_batch)
+groups = collect(build_agent(policy), tasks, reward=reward, world=shop, runs=8, concurrency=32)
+```
+
+- **`concurrency` is the largest batch,** as it is how many runs go at once. It is 8 unless
+  you set it.
+- **A batch goes when every run is waiting for the model,** or a second after the first of them
+  began to. One slow tool does not hold the rest up for longer than that.
+- **Batches go one at a time.** Prompts with different `max_tokens` never share one.
+- A run's `max_seconds` counts the time it waits for a batch.
+- `compare` samples in batches too. Anywhere else a prompt is sampled by itself: with
+  `sample`, if you gave the policy one as well, or as a batch of one.
 
 ### Tune before you train
 

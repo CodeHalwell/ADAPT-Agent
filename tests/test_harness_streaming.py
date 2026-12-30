@@ -205,7 +205,7 @@ def test_a_run_stopped_by_a_limit_has_no_separate_final_text() -> None:
     )
     events = collect_events(agent)
     assert kinds_of(events) == ["text:Checking.", "start:lookup", "finish:lookup", "RunFinished"]
-    assert events[-1].result.output == "Checking."
+    assert events[-1].result.output == ""
     assert events[-1].result.stop_reason == "max_turns"
 
 

@@ -1,4 +1,4 @@
-"""What a run was worth, from 0 to 1: :class:`Reward`.
+"""What a run was worth: :class:`Reward`, from 0 to 1 unless it can penalise.
 
 A reward is a function of the run, the task and the world the run left behind::
 
@@ -10,9 +10,17 @@ A reward is a function of the run, the task and the world the run left behind::
 - Several parts are averaged, by ``weights`` if they are given. A part is such
   a function, any :class:`~adapt_agent.optimization.metrics.Metric` (a judge's
   ``as_metric()`` among them) or another reward.
-- If a check in ``require`` does not get a full score, the reward is 0, whatever
-  the parts would have said. A model that is trained on a score learns to cheat
-  it, so this is the place for what a run must never do.
+- If a check in ``require`` does not get a full score, the reward is the lowest
+  there is, whatever the parts would have said. A model that is trained on a
+  score learns to cheat it, so this is the place for what a run must never do.
+- That lowest reward is 0. ``bounds=(-1, 1)`` makes it -1, and lets a part return
+  less than 0 for a run that did worse than nothing::
+
+      def refund_made(run, task, db):
+          if db.refunds and db.refunds != task.expected:
+              return -1.0  # the wrong order: worse than none
+          return db.refunds == task.expected
+
 - A part that raises leaves the run with no reward at all, never with a 0,
   which would teach the model that its answer was wrong.
 - A reward is a metric too: ``evaluate_agent(agent, tasks, metrics=reward,
@@ -36,7 +44,7 @@ from adapt_agent.optimization.metrics import Metric, MetricNotApplicable
 from adapt_agent.optimization.trajectory import raw_result, scoring_raw_output
 from adapt_agent.optimization.worlds import current_world
 
-#: ``(run, task, world)`` to a number from 0 to 1, or a bool.
+#: ``(run, task, world)`` to a number within the reward's bounds, or a bool.
 RewardFunction = Callable[[Any, Example, Any], float]
 
 #: How near to a full score, or to none, counts as one.
@@ -48,7 +56,7 @@ class Grade:
     """What a :class:`Reward` made of one run.
 
     Attributes:
-        reward: From 0 to 1.
+        reward: From the reward's lowest (0 unless its ``bounds`` say otherwise) to 1.
         parts: Each part's own score, by name. Empty when a check failed: the
             parts are not worked out.
         failed: The checks in ``require`` that did not pass.
@@ -70,12 +78,17 @@ class Reward(Metric):
             one).
         weights: One positive number for each part; equal by default.
         require: Checks of the same kinds. One that scores less than 1 makes
-            the reward 0.
+            the reward the lowest in ``bounds``.
         name: What reports call it.
+        bounds: The lowest and the highest reward. The lowest may be less than
+            0, for parts that penalise; it is also what a run gets if a check
+            fails or the gate stops it, so that neither is better than a
+            penalty. The highest is always 1, a run that did the job.
 
     Raises:
-        ValueError: There are no parts, two share a name, or the weights do not
-            fit them.
+        ValueError: There are no parts, two share a name, the weights do not
+            fit them, or the bounds are not as above or do not take in those of
+            a reward among the parts.
     """
 
     def __init__(
@@ -84,10 +97,12 @@ class Reward(Metric):
         weights: Sequence[float] | None = None,
         require: Sequence[Metric | RewardFunction] = (),
         name: str = "reward",
+        bounds: tuple[float, float] = (0.0, 1.0),
     ):
         super().__init__(name, self._score_row, needs_example=True)
         self.parts = named(parts)
         self.require = named(require)
+        self.bounds = self.score_range = checked_bounds(bounds, self.parts)
         self.weights = checked_weights(weights, len(self.parts))
         #: The judges among the parts, so that evaluation counts what they cost.
         self.judges = [
@@ -105,11 +120,11 @@ class Reward(Metric):
             Exception: Whatever a part or a check raised.
         """
         with scoring_raw_output(run):
-            checks = scores(self.require, run, task, world)
+            checks = scores(self.require, run, task, world, self.bounds)
             failed = tuple(name for name, score in checks.items() if score < 1 - ROUNDING)
             if failed:
-                return Grade(0.0, failed=failed)
-            found = scores(self.parts, run, task, world)
+                return Grade(self.bounds[0], failed=failed)
+            found = scores(self.parts, run, task, world, self.bounds)
         weights = dict(zip(self.parts, self.weights, strict=True))
         total = sum(weights[name] for name in found)
         if not total:
@@ -143,21 +158,49 @@ def checked_weights(weights: Sequence[float] | None, parts: int) -> tuple[float,
     return given
 
 
+def checked_bounds(
+    bounds: tuple[float, float], parts: Mapping[str, Metric | RewardFunction]
+) -> tuple[float, float]:
+    """``bounds`` as numbers, once a reward of 0 and each of ``parts`` fit in them."""
+    lowest, highest = map(float, bounds)
+    if not (math.isfinite(lowest) and lowest <= 0 and highest == 1):
+        raise ValueError(
+            f"bounds must be (lowest, 1), with a lowest of 0 or less, not {tuple(bounds)!r}: "
+            "1 is the reward of a run that did the job"
+        )
+    for name, part in parts.items():
+        if isinstance(part, Reward) and part.bounds[0] < lowest:
+            raise ValueError(
+                f"{name!r} can be as low as {part.bounds[0]:g}, and this reward only {lowest:g}: "
+                "widen its bounds"
+            )
+    return lowest, highest
+
+
 def scores(
-    graders: Mapping[str, Metric | RewardFunction], run: Any, task: Example, world: Any
+    graders: Mapping[str, Metric | RewardFunction],
+    run: Any,
+    task: Example,
+    world: Any,
+    bounds: tuple[float, float],
 ) -> dict[str, float]:
     """Each grader's score, leaving out those that do not apply to the task."""
     found = {}
     for name, grader in graders.items():
         try:
-            found[name] = score_of(name, grader, run, task, world)
+            found[name] = score_of(name, grader, run, task, world, bounds)
         except MetricNotApplicable:
             continue
     return found
 
 
 def score_of(
-    name: str, grader: Metric | RewardFunction, run: Any, task: Example, world: Any
+    name: str,
+    grader: Metric | RewardFunction,
+    run: Any,
+    task: Example,
+    world: Any,
+    bounds: tuple[float, float],
 ) -> float:
     if isinstance(grader, Reward):
         return grader.grade(run, task, world).reward
@@ -165,9 +208,11 @@ def score_of(
         extract = extract_output_payload if grader.structural else extract_output_text
         return grader(extract(run), task.expected, task)
     value = grader(run, task, world)
-    if not isinstance(value, (int, float)) or not 0 <= value <= 1:
+    lowest, highest = bounds
+    if not isinstance(value, (int, float)) or not lowest <= value <= highest:
         raise ValueError(
-            f"{name} returned {value!r}; a reward is a number from 0 to 1, or True or False"
+            f"{name} returned {value!r}; this reward takes a number from {lowest:g} to "
+            f"{highest:g} (its bounds), or True or False"
         )
     return float(value)
 

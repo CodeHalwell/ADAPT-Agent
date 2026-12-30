@@ -40,7 +40,7 @@ from adapt_agent.core.messages import (
     parse_arguments,
 )
 from adapt_agent.exceptions import SecurityBlockedError
-from adapt_agent.harness import WITHHELD, Agent, Hooks, ScriptedProvider, tool
+from adapt_agent.harness import WITHHELD, Agent, Budget, Hooks, ScriptedProvider, tool
 from adapt_agent.harness.testing import ScriptExhausted, call_tool, reply, tool_calls
 from adapt_agent.harness.tools import Tool, ToolDefinitionError, render_result, validate
 from adapt_agent.observability import AgentObserver
@@ -3230,7 +3230,41 @@ def test_max_turns() -> None:
         lambda request: tool_calls(("lookup_order", {"order_id": "1"}), text="again"), max_turns=3
     )
     result = agent.run("go")
-    assert (result.stop_reason, result.output, len(model.requests)) == ("max_turns", "again", 3)
+    assert (result.stop_reason, result.output, len(model.requests)) == ("max_turns", "", 3)
+    assert result.messages[-2].text == "again"  # what it wrote on the way is in the history
+
+
+@pytest.mark.parametrize(
+    ("limit", "options"),
+    [
+        ("max_turns", {"max_turns": 1}),
+        ("max_tool_calls", {"max_tool_calls": 0}),
+        ("max_repeat_tool_calls", {"max_repeat_tool_calls": 1, "on_repeat": "stop"}),
+        ("timeout", {"max_seconds": 0.2}),
+        ("budget", {"budget": Budget(tokens=1)}),
+        ("pause_turn", {"max_pause_turns": 0}),
+    ],
+)
+def test_what_a_model_wrote_before_a_limit_is_not_its_answer(
+    limit: str, options: dict[str, Any]
+) -> None:
+    """A caller that reads ``if result.output`` would take its reasoning for one."""
+
+    @tool
+    async def look(order_id: str) -> str:
+        """Look an order up."""
+        await asyncio.sleep(5 if limit == "timeout" else 0)
+        return "shipped"
+
+    def thinks(request: Any) -> Any:
+        if limit == "pause_turn":
+            return reply("<think>Hm.</think>", stop_reason="pause_turn")
+        return tool_calls(("look", {"order_id": "1"}), text="<think>Hm.</think>", usage=(1, 1))
+
+    agent, _ = make_agent(thinks, tools=[look], **options)
+    result = agent.run("go")
+    assert (result.stop_reason, result.output, str(result)) == (limit, "", "")
+    assert any(message.text == "<think>Hm.</think>" for message in result.messages)
 
 
 def test_max_tool_calls_answers_the_rest_without_running_them() -> None:

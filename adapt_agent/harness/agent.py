@@ -238,6 +238,16 @@ class Agent:
         max_turns: Most model calls in one run.
         max_tool_calls: Most tool calls handled in one run, refused and invalid
             ones included (``None``: no limit).
+        max_repeat_tool_calls: Most turns running that may make the same tool
+            calls, with the same arguments (``None``: no limit). A small model can
+            answer an error with the call that caused it until its turns run out.
+            A turn that also makes a call the last one did not is no repeat. A
+            tool that polls is, so leave room for it (see
+            :mod:`adapt_agent.harness.repeats`).
+        on_repeat: What becomes of the next such turn, whose calls are not run.
+            ``"warn"`` (the default) tells the model so, and to try something
+            different; ``"stop"`` ends the run with
+            ``stop_reason="max_repeat_tool_calls"``.
         max_seconds: Wall-clock limit for one run, loading its instructions
             and MCP tools included (``None``: no limit).
         budget: A :class:`~adapt_agent.harness.budget.Budget`: the most tokens
@@ -308,6 +318,8 @@ class Agent:
         context: ContextPolicy | Iterable[ContextPolicy] | None = None,
         max_turns: int = 10,
         max_tool_calls: int | None = None,
+        max_repeat_tool_calls: int | None = None,
+        on_repeat: Literal["warn", "stop"] = "warn",
         max_seconds: float | None = None,
         budget: Budget | None = None,
         max_tool_result_chars: int | None = None,
@@ -333,6 +345,7 @@ class Agent:
             max_seconds=max_seconds,
             output_retries=output_retries,
         )
+        check_repeats(max_repeat_tool_calls, on_repeat)
         validators = output_checks(output_type, output_validators)
         check_type("budget", budget, Budget)
         check_type("router", router, Router)
@@ -404,6 +417,8 @@ class Agent:
         )
         self.max_turns = max_turns
         self.max_tool_calls = max_tool_calls
+        self.max_repeat_tool_calls = max_repeat_tool_calls
+        self.on_repeat = on_repeat
         self.max_seconds = max_seconds
         #: The run budget (:class:`~adapt_agent.harness.budget.Budget`), or ``None``.
         self.budget = budget
@@ -1481,6 +1496,14 @@ def check_options(
         positive_int("max_tool_result_chars", max_tool_result_chars)
     check_seconds(max_seconds)
     positive_int("output_retries", output_retries, allow_zero=True)
+
+
+def check_repeats(max_repeat_tool_calls: Any, on_repeat: Any) -> None:
+    """Refuse a limit on repeated calls that is out of range, or says to do something else."""
+    if max_repeat_tool_calls is not None:
+        positive_int("max_repeat_tool_calls", max_repeat_tool_calls)
+    if on_repeat not in ("warn", "stop"):
+        raise ValueError(f"on_repeat must be 'warn' or 'stop', not {on_repeat!r}")
 
 
 def output_checks(

@@ -16,7 +16,13 @@ It is three functions, and a trainer's library has all three:
   that token: a web page could then end its turn and write the next;
 - ``sample(prompt, max_tokens)`` returns a :class:`Sample`, or an awaitable of
   one. ``max_tokens`` is the agent's own setting, or ``None`` for the trainer's;
-- ``parse(sampled, tools)`` returns the reply's content blocks.
+- ``parse(sampled, tools)`` returns the reply's content blocks. Reasoning belongs in
+  a ``RawBlock(SampledPolicy.name, ...)``: it stays in the history, which ``render`` is
+  given, and is no part of the answer that a run returns.
+
+A fourth, ``sample_batch(prompts, max_tokens)``, returns a :class:`Sample` for each of
+several prompts. :func:`~adapt_agent.harness.collecting.collect` gives it the prompts of
+all the runs that are waiting for the model (see :mod:`~adapt_agent.harness.batching`).
 
 :mod:`adapt_agent.harness.tinker` fills them in for Tinker, and
 :class:`~adapt_agent.harness.testing.ScriptedPolicy` plays a script, offline.
@@ -40,6 +46,7 @@ from adapt_agent.core.messages import (
     ToolUseBlock,
 )
 from adapt_agent.harness._waiting import run_to_completion
+from adapt_agent.harness.batching import joined
 from adapt_agent.optimization.providers import ModelProvider
 
 
@@ -78,6 +85,10 @@ class Prompt(NamedTuple):
 Render = Callable[[str | None, Sequence[Message], Sequence[ToolSpec]], Sequence[int] | Prompt]
 #: The prompt's ids, and the most tokens to sample, to the reply.
 Sampler = Callable[[Sequence[int], int | None], Sample | Awaitable[Sample]]
+#: Several prompts' ids, and the most tokens to sample for each, to a reply for each, in order.
+BatchSampler = Callable[
+    [Sequence[Sequence[int]], int | None], Sequence[Sample] | Awaitable[Sequence[Sample]]
+]
 
 
 class SampledPolicy(ModelProvider):
@@ -96,21 +107,37 @@ class SampledPolicy(ModelProvider):
 
     Args:
         render: Messages and tools to token ids.
-        sample: Token ids to a :class:`Sample`; may be a coroutine function.
+        sample: Token ids to a :class:`Sample`; may be a coroutine function. Not
+            needed if there is a ``sample_batch``, which is then given one prompt
+            at a time outside a collection.
         parse: Sampled ids to content blocks. A tool call may leave its ``id``
             empty. Not needed if ``render`` returns a :class:`Prompt`.
         model: The model's name, for its price and for the record.
+        sample_batch: Several prompts' ids to a :class:`Sample` for each, in the
+            same order; may be a coroutine function. ``collect`` samples with it
+            the runs that are waiting at once, and never calls it twice at a time.
+            A plain function holds up everything else while it works, as a plain
+            ``sample`` does. A run's ``max_seconds`` counts its wait for a batch.
     """
 
     name = "policy"
     returns_tokens = True
 
     def __init__(
-        self, render: Render, sample: Sampler, parse: Parse | None = None, *, model: str = "policy"
+        self,
+        render: Render,
+        sample: Sampler | None = None,
+        parse: Parse | None = None,
+        *,
+        model: str = "policy",
+        sample_batch: BatchSampler | None = None,
     ):
+        if sample is None and sample_batch is None:
+            raise TypeError(f"{type(self).__name__} needs `sample` or `sample_batch`")
         super().__init__(model, temperature=None)
         self._render = render
         self._sample = sample
+        self._sample_batch = sample_batch
         self._parse = parse
         self._call_ids = itertools.count(1)
 
@@ -141,8 +168,7 @@ class SampledPolicy(ModelProvider):
                 f"takes no {', '.join(refused)}; set it in the trainer"
             )
         prompt, parse = self._prompt(system, messages, tools)
-        sampled = self._sample(prompt, settings.get("max_tokens"))
-        sample = await sampled if inspect.isawaitable(sampled) else sampled
+        sample = await self._draw(prompt, settings.get("max_tokens"))
         content, stop_reason = self._reply(sample, parse(sample.ids, tools), tools)
         return ModelResponse(
             content,
@@ -154,6 +180,35 @@ class SampledPolicy(ModelProvider):
                 prompt, tuple(sample.ids), tuple(sample.logprobs), sample.id, sample.cached
             ),
         )
+
+    async def _draw(self, prompt: Sequence[int], max_tokens: int | None) -> Sample:
+        """The reply to ``prompt``: in a batch with other runs', where there are any."""
+        batches = None if self._sample_batch is None else joined()
+        if batches is not None:
+            together, run = batches
+            return await together.sample(run, self, prompt, max_tokens)
+        if self._sample is None:
+            return (await self.sample_together([prompt], max_tokens))[0]
+        sampled = self._sample(prompt, max_tokens)
+        return await sampled if inspect.isawaitable(sampled) else sampled
+
+    async def sample_together(
+        self, prompts: Sequence[Sequence[int]], max_tokens: int | None
+    ) -> Sequence[Sample]:
+        """A reply to each of ``prompts``, from one call to ``sample_batch``.
+
+        Raises:
+            ValueError: It gave more replies than there are prompts, or fewer.
+        """
+        if self._sample_batch is None:
+            raise TypeError(f"{type(self).__name__} has no `sample_batch`")
+        sampled = self._sample_batch(prompts, max_tokens)
+        samples = await sampled if inspect.isawaitable(sampled) else sampled
+        if len(samples) != len(prompts):
+            raise ValueError(
+                f"sample_batch gave {len(samples)} sample(s) for {len(prompts)} prompt(s)"
+            )
+        return samples
 
     def _prompt(
         self, system: str | None, messages: Sequence[Message], tools: Sequence[ToolSpec]

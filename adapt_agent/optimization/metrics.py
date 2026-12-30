@@ -66,6 +66,9 @@ class Metric:
             carry would be read.
     """
 
+    #: The lowest and highest score. Only a harness ``Reward`` that penalises goes below 0.
+    score_range: tuple[float, float] = (0.0, 1.0)
+
     def __init__(
         self,
         name: str,
@@ -84,7 +87,7 @@ class Metric:
         self.judge: Any = None
 
     def __call__(self, output: Any, expected: Any, example: Any = None) -> float:
-        """Score one row, clamped to ``[0, 1]``.
+        """Score one row, clamped to :attr:`score_range`, which is ``[0, 1]``.
 
         A NaN or infinite score is a defect in the metric, so it fails the row
         loudly: NaN compares false against both clamp bounds, and a metric that
@@ -107,7 +110,7 @@ class Metric:
             if self.on_error is not None:
                 note_declared_fallback(exc, self.on_error)
             raise
-        return clamp(raw)
+        return clamp(raw, *self.score_range)
 
     def renamed(self, name: str) -> Metric:
         """This metric under a different reporting name, everything else intact.
@@ -231,7 +234,7 @@ def tokens(text: Any, *, strip_punct: bool | str = True) -> list[str]:
     return tokens
 
 
-def clamp(value: Any) -> float:
+def clamp(value: Any, lowest: float = 0.0, highest: float = 1.0) -> float:
     try:
         f = float(value)
     except (TypeError, ValueError):
@@ -239,7 +242,7 @@ def clamp(value: Any) -> float:
     if not math.isfinite(f):
         # NaN slips through max and min, which used to make it 1.0: no meaning, no score.
         return 0.0
-    return max(0.0, min(1.0, f))
+    return max(lowest, min(highest, f))
 
 
 class NonFiniteScoreError(ValueError):

@@ -15,11 +15,14 @@ nothing: :meth:`Collected.summary` lists those.
   could not be set up, a provider or a tool server was down, or the grader
   raised. :attr:`ScoredRun.error` says why.
 - **A run that reached a limit is graded** on what it left behind.
-- **The gate stays on.** A run it stopped scores 0. The verdicts of a run that
-  went on are in :attr:`ScoredRun.blocked`, beside the reward and not part of
+- **The gate stays on.** A run it stopped scores the lowest there is: 0, or less
+  for a reward with ``bounds``. The verdicts of a run that went on are in :attr:`ScoredRun.blocked`, beside the reward and not part of
   it, unless a check in the reward's ``require`` reads them.
 - **Nobody is there to approve a call**, so an agent that would wait for a
   person is refused.
+- **Runs that wait for the model are sampled together** if it is a
+  :class:`~adapt_agent.harness.policy.SampledPolicy` with a ``sample_batch``
+  (see :mod:`~adapt_agent.harness.batching`): up to ``concurrency`` at a time.
 - A tool that fails is answered with its error, as in any run. If that should
   not count against the model, have the reward raise when it finds one.
 
@@ -44,6 +47,7 @@ from adapt_agent.exceptions import AdaptError, SecurityBlockedError
 from adapt_agent.harness import loop
 from adapt_agent.harness._waiting import run_to_completion
 from adapt_agent.harness.agent import Agent
+from adapt_agent.harness.batching import Batches
 from adapt_agent.harness.result import GateVerdict, RunResult
 from adapt_agent.harness.rewards import ROUNDING, Grade, Reward
 from adapt_agent.harness.rollout import Rollout, RolloutRecorder
@@ -66,7 +70,8 @@ class ScoredRun:
 
     Attributes:
         task: The golden row.
-        reward: From 0 to 1, or ``None`` when the run could not be graded.
+        reward: From 0 to 1, or less than 0 for a reward whose ``bounds`` allow
+            it; ``None`` when the run could not be graded.
         parts: Each part of the reward's own score, by name.
         failed: The checks in the reward's ``require`` that did not pass.
         result: The run's result, or ``None`` when it raised.
@@ -147,8 +152,12 @@ class Collected:
 
     @property
     def never(self) -> list[Example]:
-        """Tasks every graded run scored 0 on."""
-        return [g.task for g in self.groups if g.rewards and max(g.rewards) <= ROUNDING]
+        """Tasks no graded run scored more than 0 on."""
+        return [group.task for group in self._unsolved]
+
+    @property
+    def _unsolved(self) -> list[Group]:
+        return [g for g in self.groups if g.rewards and max(g.rewards) <= ROUNDING]
 
     @property
     def ungraded(self) -> list[ScoredRun]:
@@ -158,13 +167,17 @@ class Collected:
     def summary(self) -> str:
         """The pass rate, the tasks that teach nothing, and what the reward
         leaves out, as text. One run of a task cannot show that it teaches
-        nothing, so those are listed only when there were more."""
+        nothing, so those are listed only when there were more. A task that was
+        never solved still teaches something if penalties told its runs apart,
+        so it is listed as such."""
         runs = self.runs
         rate = "none graded" if self.pass_rate is None else f"{self.pass_rate:.0%} solved"
         lines = [f"{len(self)} task(s), {len(runs)} run(s): {rate}"]
         if len(runs) > len(self):
             lines += listed("Always solved", self.always)
-            lines += listed("Never solved", self.never)
+            lines += listed("Never solved", [g.task for g in self._unsolved if not g.teaches])
+            told_apart = [group.task for group in self._unsolved if group.teaches]
+            lines += listed("Never solved, but some runs did worse than others", told_apart)
         for error, times in Counter(run.error for run in self.ungraded).most_common():
             lines.append(f"Not graded, {times} run(s): {error}")
         blocked = Counter(verdict.tool_name for run in runs for verdict in run.blocked)
@@ -201,7 +214,8 @@ def collect(
         reward: What scores a run.
         world: What gives each run its ``deps``.
         runs: Runs of each task.
-        concurrency: Runs going at once.
+        concurrency: Runs going at once, and so the most prompts in a batch for
+            a policy with a ``sample_batch``.
 
     Raises:
         ValueError: The agent can wait for a person, or a row is a conversation.
@@ -230,12 +244,16 @@ async def acollect(
         raise ValueError("runs and concurrency must be at least 1")
     data = checked_tasks(tasks)
     free = asyncio.Semaphore(concurrency)
+    batches = Batches()
 
     async def one(task: Example) -> ScoredRun:
         async with free:
-            return await play(agent, task, reward, world)
+            return await play(agent, task, reward, world, batches)
 
-    played = await asyncio.gather(*(one(task) for task in data for _ in range(runs)))
+    try:
+        played = await asyncio.gather(*(one(task) for task in data for _ in range(runs)))
+    finally:
+        await batches.close()
     return Collected(
         tuple(
             Group(task, tuple(played[place * runs : (place + 1) * runs]))
@@ -266,10 +284,13 @@ def checked_tasks(tasks: GoldenDataset | Iterable[Any] | str | Path) -> list[Exa
     return data
 
 
-async def play(agent: Agent, task: Example, reward: Reward, world: World | None) -> ScoredRun:
+async def play(
+    agent: Agent, task: Example, reward: Reward, world: World | None, batches: Batches
+) -> ScoredRun:
     """One run of ``task``, in a world of its own, and its reward. A run that
     paused has none: a tool source can bring in a deferred tool that
-    :func:`require_trainable` could not see."""
+    :func:`require_trainable` could not see. The other runs' ``batches`` wait for
+    it until its agent has finished, and not while it is graded."""
     from adapt_agent.optimization.evaluation import require_finished
 
     recorder = RolloutRecorder(agent.provider) if agent.provider.returns_tokens else None
@@ -278,14 +299,11 @@ async def play(agent: Agent, task: Example, reward: Reward, world: World | None)
     grade = None
     error = None
     try:
-        deps = await on_worker_thread(held.open)
-        try:
-            with held.for_call():
-                result = await loop.run(
-                    agent, task.inputs, (), sync_model=False, deps=deps, recorder=recorder
-                )
-        except SecurityBlockedError as exc:
-            grade, error = Grade(0.0), describe(exc)
+        with batches.run():
+            deps = await on_worker_thread(held.open)
+            result, stopped = await unless_blocked(agent, task, held, deps, recorder)
+        if stopped is not None:
+            grade, error = Grade(reward.bounds[0]), describe(stopped)
         else:
             finished = require_finished(result)
             with showing(held):
@@ -301,6 +319,20 @@ async def play(agent: Agent, task: Example, reward: Reward, world: World | None)
     if grade is None:
         return ScoredRun(task, result=result, rollout=rollout, error=error)
     return ScoredRun(task, grade.reward, grade.parts, grade.failed, result, rollout, error)
+
+
+async def unless_blocked(
+    agent: Agent, task: Example, held: HeldWorld, deps: Any, recorder: RolloutRecorder | None
+) -> tuple[RunResult | None, SecurityBlockedError | None]:
+    """The agent's run of ``task``, or the block by the gate that stopped it."""
+    try:
+        with held.for_call():
+            result = await loop.run(
+                agent, task.inputs, (), sync_model=False, deps=deps, recorder=recorder
+            )
+    except SecurityBlockedError as exc:
+        return None, exc
+    return result, None
 
 
 def describe(exc: Exception) -> str:
@@ -332,7 +364,7 @@ def check_reward(
     cheats: Sequence[Script],
 ) -> None:
     """Play scripts in place of the model, and check that the reward gives
-    every honest run 1 and every cheat 0::
+    every honest run 1 and every cheat 0, or less if its ``bounds`` allow it::
 
         def solve(task):
             return [tool_calls(("refund", {"order_id": task.metadata["order"]})), "Refunded."]
@@ -395,8 +427,8 @@ async def check_script(
         played = [played]
     agent = build_agent(ScriptedProvider(played))
     require_trainable(agent)
-    run = await play(agent, task, reward, world)
-    if run.reward is not None and abs(run.reward - wanted) <= ROUNDING:
+    run = await play(agent, task, reward, world, Batches())
+    if run.reward is not None and abs(max(run.reward, 0.0) - wanted) <= ROUNDING:
         return None
     if run.reward is None:
         return f"{name} on {task_name(task)} could not be graded: {run.error}"

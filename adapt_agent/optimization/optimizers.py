@@ -82,6 +82,7 @@ from adapt_agent.optimization.evaluation import (
     EvaluationHarness,
     EvaluationReport,
     ExampleResult,
+    lowest_score,
     row_guard,
 )
 from adapt_agent.optimization.metrics import Metric, _MetricCache
@@ -1430,6 +1431,7 @@ class Optimizer:
         margin: float = 0.02,
     ):
         check_objective(objective, margin)
+        check_scores_for(objective, harness)
         check_run_budgets(max_evals, max_agent_calls, max_tokens, max_seconds, max_cost)
         check_measurement_options(
             holdout_mde=holdout_mde,
@@ -5491,6 +5493,17 @@ def check_objective(objective: Any, margin: Any) -> None:
     number = isinstance(margin, (int, float)) and not isinstance(margin, bool)
     if not number or not 0 < margin < math.inf:
         raise ValueError(f"margin must be a number above 0, got {margin!r}")
+
+
+def check_scores_for(objective: str, harness: EvaluationHarness) -> None:
+    """Refuse a search for cost by a score that can be less than 0: the test that the
+    score holds rests on the most a row can lose, which it takes to be 1."""
+    for metric in harness.metrics if objective == "cost" else ():
+        if metric.name == harness.primary_metric and lowest_score(metric) < 0:
+            raise ValueError(
+                f"objective='cost' needs scores from 0 to 1, and {metric.name!r} can be as low "
+                f"as {lowest_score(metric):g}: search with a reward that has no bounds"
+            )
 
 
 def check_verification(verify: Any, cv_folds: Any) -> None:

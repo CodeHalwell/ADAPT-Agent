@@ -264,7 +264,7 @@ its `refusal` field) map onto them.
 | `pause_turn` | Append the response unchanged and ask again, with no extra user message. It counts as a turn, and the number of resumes is capped. |
 | `max_tokens`, `context_window_exceeded` | Raise `TruncatedResponseError`. Tools from a truncated turn never run, because their arguments may be cut off. |
 | `refusal` | Finish with `stop_reason="refusal"`, and run none of that turn's tools. This is a result, not an error, so an eval can score it, including evals that expect a refusal. |
-| Out of turns, tool calls or time | Finish with `stop_reason` set to `"max_turns"`, `"max_tool_calls"` or `"timeout"`, returning the last text. |
+| Out of turns, tool calls or time | Finish with `stop_reason` set to `"max_turns"`, `"max_tool_calls"` or `"timeout"`, and no output: the last text is not an answer, and may be the model's reasoning. |
 
 **Run state for policy rules.** Tool-scoped policy rules see
 `state = {"agent_id", "turn", "messages", "tool_calls", "tool_call_count"}`,
@@ -1142,6 +1142,16 @@ without log-probabilities.
 - *`world=` is on `evaluate_agent`, `EvaluationHarness` and both `optimize`
   methods. Each try of a row has a world of its own. It cannot be combined with
   `deps=`, or used with conversations.*
+
+*Added in 0.15, after the first live runs with small models:*
+
+- *A reward can penalise, down to a lowest that `bounds=` sets. A failed check and a
+  run the gate stopped get that lowest reward. With 0 they would beat a penalty, and a
+  model could learn to break a rule to escape one.*
+- *`SampledPolicy(sample_batch=...)` samples the runs that are waiting together. A
+  batch goes when every run is waiting, or a second after the first began to: runs
+  can hold one another up through a hook or a lock, which a batch that waited for
+  all of them would turn into a deadlock.*
 
 ```python
 @contextmanager

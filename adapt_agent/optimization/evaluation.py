@@ -396,9 +396,16 @@ def add_amounts(total: dict[str, float], more: dict[str, float] | None, prefix: 
         total[prefix + key] = total.get(prefix + key, 0.0) + value
 
 
-def fallback_score(fallback: Any) -> float:
-    """The score of a permanent metric failure: its fallback within [0, 1], else 0.0."""
-    return 0.0 if fallback is None else max(0.0, min(1.0, float(fallback)))
+def lowest_score(metric: Any) -> float:
+    """What a row that failed scores: 0.0, or less for a reward that penalises,
+    as a failure must not score better than a penalty."""
+    return float(getattr(metric, "score_range", (0.0, 1.0))[0])
+
+
+def fallback_score(metric: Any, fallback: Any) -> float:
+    """The score of a permanent failure of ``metric``: its fallback within [0, 1],
+    else the lowest it gives."""
+    return lowest_score(metric) if fallback is None else max(0.0, min(1.0, float(fallback)))
 
 
 def first_turn_errors(turns: list[dict[str, Any]]) -> dict[str, str]:
@@ -1549,7 +1556,7 @@ class EvaluationHarness:
             inputs=example.inputs if self.capture_output else None,
             output=None,
             expected=example.expected,
-            scores={m.name: 0.0 for m in self.metrics},
+            scores={m.name: lowest_score(m) for m in self.metrics},
             latency=latency,
             error=str(exc),
             transient=transient,
@@ -1982,7 +1989,7 @@ class EvaluationHarness:
                 index,
                 exc,
             )
-            return fallback_score(fallback), False, f"{type(exc).__name__}: {exc}"
+            return fallback_score(metric, fallback), False, f"{type(exc).__name__}: {exc}"
         logger.warning(
             "Metric %s failed transiently on example %d (its own retries "
             "were already spent); excluded from the score: %s",
@@ -2012,7 +2019,7 @@ class EvaluationHarness:
             )
             return 0.0, True, None
         logger.warning("Metric %s raised on example %d: %s", metric.name, index, exc)
-        return fallback_score(fallback), False, f"{type(exc).__name__}: {exc}"
+        return fallback_score(metric, fallback), False, f"{type(exc).__name__}: {exc}"
 
     def _wait_to_retry_metric(
         self, metric: Metric, exc: Exception, index: int, attempt: int, elapsed: float
