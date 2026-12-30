@@ -152,10 +152,10 @@ up to `output_retries` times. Then the run stops with `invalid_output`.
 ## Limits, retries and context
 
 - `max_turns`, `max_tool_calls`, `max_seconds`, `budget=Budget(tokens=..., cost=...)`.
-- `max_repeat_tool_calls=2` stops a model that makes the same calls turn after turn: they
-  are not run and it is told so, or with `on_repeat="stop"` the run ends.
   A cost budget needs a price for each model, set with
   `adapt_agent.optimization.pricing.set_model_prices`.
+- `max_repeat_tool_calls=2` stops a model that makes the same calls turn after turn: they
+  are not run and it is told so, or with `on_repeat="stop"` the run ends.
 - `retry=RetryPolicy(attempts=3)` and `fallbacks=["provider:model"]` cover transient
   errors only.
 - `context=Summarize(trigger_tokens=...)` works with any provider.

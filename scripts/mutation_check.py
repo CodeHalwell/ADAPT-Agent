@@ -8261,6 +8261,14 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=_TESTS_HARNESS_REPEATS,
     ),
     Mutant(
+        "repeat-guard-forgets-summarised-turns",
+        "adapt_agent/harness/repeats.py",
+        "    for part in (*replaced, messages):\n",
+        "    for part in (messages,):\n",
+        "a repeat is counted across a summary of the conversation",
+        tests=_TESTS_HARNESS_REPEATS,
+    ),
+    Mutant(
         "limit-returns-reasoning",
         _HARNESS_LOOP,
         'return (self._last_text if limit == "handoff" else ""), limit',

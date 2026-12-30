@@ -882,6 +882,8 @@ print(result.messages[-2].tool_results[0].content)
   `on_repeat="stop"` ends the run, with `stop_reason="max_repeat_tool_calls"`.
 - **A turn is a repeat if it makes no call that the turn before it did not make.** An agent
   that edits a file and runs the same tests each turn is not repeating itself.
+- **Turns that a summary replaced still count**, so an agent with a
+  `Summarize` [context policy](#context-management) is held to the same limit.
 - **What the calls returned is not looked at.** An agent that asks again and again
   whether a job has finished needs a limit that leaves room for that.
 - It covers every tool, `run_code` of a [code interpreter](#code-interpreter) included, but

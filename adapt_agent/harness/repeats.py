@@ -13,13 +13,14 @@ is not looked at. A tool that is right to call again and again, to see whether a
 finished, needs a limit that leaves room for it.
 
 It is worked out from the conversation, and not counted as the run goes, so a run that
-paused and was resumed is held to the same limit.
+paused and was resumed is held to the same limit. So is one whose conversation was
+summarised: :func:`unsummarized` puts back the turns a summary replaced.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from adapt_agent.core.messages import Message, jsonable
 from adapt_agent.harness.output import FINAL_RESULT
@@ -48,6 +49,21 @@ def repeated_turns(messages: Sequence[Message]) -> int:
     return turns
 
 
+def unsummarized(
+    messages: Sequence[Message], replaced: Iterable[Sequence[Message]], kept: int
+) -> list[Message]:
+    """A run's conversation as it would be had it never been summarised: each summary's
+    ``replaced`` messages, oldest first, then ``messages``.
+
+    Each conversation after the first opens with the ``kept`` messages that no summary
+    replaces and then the summary, which are left out.
+    """
+    whole: list[Message] = []
+    for part in (*replaced, messages):
+        whole.extend(part[kept + 1 :] if whole else part)
+    return whole
+
+
 def calls_of(message: Message) -> frozenset[str]:
     """What tells ``message``'s calls from others, in no order. A turn that answers through
     ``final_result`` has none: the calls beside the answer were not run."""
@@ -59,4 +75,4 @@ def calls_of(message: Message) -> frozenset[str]:
     )
 
 
-__all__ = ["REPEATED", "repeated_turns"]
+__all__ = ["REPEATED", "repeated_turns", "unsummarized"]

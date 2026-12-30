@@ -206,7 +206,7 @@ from adapt_agent.harness.output import (
     output_schema,
     run_validators,
 )
-from adapt_agent.harness.repeats import REPEATED, repeated_turns
+from adapt_agent.harness.repeats import REPEATED, repeated_turns, unsummarized
 from adapt_agent.harness.result import (
     ALLOWED,
     APPROVAL,
@@ -2310,9 +2310,13 @@ class _Run:
 
     def _repeats(self) -> bool:
         """Whether the turn the history ends with makes the same calls as the turns
-        before it, one turn more often than the agent allows."""
+        before it, one turn more often than the agent allows. Turns that a summary
+        has replaced since still count."""
         most = self.agent.max_repeat_tool_calls
-        return most is not None and repeated_turns(self.messages) > most
+        if most is None:
+            return False
+        replaced = [summary.replaced for summary in self.summaries]
+        return repeated_turns(unsummarized(self.messages, replaced, self._kept)) > most
 
     def _limit_reached(self) -> str | None:
         """The limit that stops the reply's next call from running, if any.

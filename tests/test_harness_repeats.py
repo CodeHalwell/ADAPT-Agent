@@ -8,6 +8,7 @@ though it runs the same test after every edit, is left alone.
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from typing import Any
 
@@ -18,11 +19,13 @@ from adapt_agent.core.messages import Message, ToolResultBlock, ToolUseBlock
 from adapt_agent.harness import (
     DEFER,
     Agent,
+    Checkpoint,
     CodeInterpreter,
     Route,
     Router,
     ScriptedDecisions,
     ScriptedProvider,
+    Summarize,
     ToolFinished,
     tool,
 )
@@ -219,6 +222,54 @@ def test_a_run_that_was_paused_is_held_to_the_same_limit() -> None:
     done = agent.resume(paused, decisions={"0": True})
     # Nobody is asked to approve the same call again.
     assert (done.output, desk.ran) == ("Done.", ["look 7"]) and REPEATED in answers(done)[1]
+
+
+def summarised(request: Any, spin: Any = LOOK) -> Any:
+    """A model that repeats itself, and is asked for a summary after each turn."""
+    if request.messages[-1].text.startswith("Summarize the transcript"):
+        return "<summary>Order 7 was looked up.</summary>"
+    return tool_calls(spin)
+
+
+EVERY_TURN = Summarize(trigger_tokens=1)
+
+
+@pytest.mark.parametrize("examples", [0, 2])
+def test_a_summary_does_not_let_a_run_start_again(examples: int) -> None:
+    """Each turn is summarised, so the conversation never holds two of them."""
+    desk = Desk()
+    shown = [Message.user("Order 1?"), Message.assistant("Sent.")][:examples]
+    options = {"context": EVERY_TURN, "few_shot": shown, "max_turns": 9}
+    agent = spinning(desk, summarised, max_repeat_tool_calls=2, on_repeat="stop", **options)
+    result = agent.run("Order 7?")
+    assert desk.ran == ["look 7", "look 7"] and len(result.summaries) == 2
+    assert result.stop_reason == "max_repeat_tool_calls"
+
+
+def test_a_summarised_run_that_was_paused_is_held_to_the_same_limit() -> None:
+    gate = GovernanceGate(tool_policy=ToolPolicy(require_approval=["look"]))
+    desk = Desk()
+    options = {"gate": gate, "approve": DEFER, "context": EVERY_TURN, "on_repeat": "stop"}
+    agent = spinning(desk, summarised, max_repeat_tool_calls=2, max_turns=9, **options)
+    result = agent.run("Order 7?")
+    for _ in range(2):
+        assert result.stop_reason == "awaiting_approval"
+        checkpoint = Checkpoint(json.loads(json.dumps(result.checkpoint.to_record())))
+        waiting = [call.id for call in result.pending]
+        result = agent.resume(checkpoint, decisions=dict.fromkeys(waiting, True))
+    assert result.stop_reason == "max_repeat_tool_calls" and desk.ran == ["look 7"] * 2
+
+
+def test_a_question_asked_after_a_summary_is_still_a_new_one() -> None:
+    desk = Desk()
+    script = [tool_calls(LOOK), "No.", "<summary>It was not found.</summary>"]
+    script += [tool_calls(LOOK), "<summary>It was not found again.</summary>", "Still no."]
+    options = {"context": Summarize(trigger_tokens=1), "max_repeat_tool_calls": 1}
+    session = spinning(desk, script[:2], max_repeat_tool_calls=1).session()
+    session.run("Order 7?")
+    later = spinning(desk, script[2:], **options)
+    assert later.run("And now?", history=session.messages).output == "Still no."
+    assert desk.ran == ["look 7", "look 7"]
 
 
 @pytest.mark.parametrize(
